@@ -124,6 +124,19 @@ pub(super) enum Gyro {
     Off,
 }
 
+/// Who reads the controller when Steam started the game: Steam then always
+/// runs its own controllers through Steam Input (turning Steam Input off for
+/// the game does not change that) and hands the game an emulated Xbox pad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reader {
+    /// larp reads the controller itself through SDL, as without Steam, and
+    /// leaves Steam's emulated pad for it out (it falls back to that pad
+    /// while SDL does not see the controller).
+    Larp,
+    /// Steam's emulated pad, as the Steam Input layout makes it.
+    Steam,
+}
+
 /// The `steam_*` settings of `controls.ini`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Config {
@@ -150,6 +163,7 @@ pub(super) struct Config {
     /// the title sends it (its heavy motor in the left grip, its light one in
     /// the right), 1 the same in both grips.
     pub rumble_mix: f32,
+    pub reader: Reader,
 }
 
 /// How far the camera turns for a thumb moved across the whole right
@@ -187,6 +201,7 @@ impl Default for Config {
             invert_y: false,
             rumble_strength: 0.8,
             rumble_mix: 0.8,
+            reader: Reader::Larp,
         }
     }
 }
@@ -252,6 +267,14 @@ impl Config {
         });
         take("steam_rumble_strength", &mut |v| number(v, 0.0..=2.0, &mut config.rumble_strength));
         take("steam_rumble_mix", &mut |v| number(v, 0.0..=1.0, &mut config.rumble_mix));
+        take("steam_reader", &mut |v| {
+            config.reader = match v.trim().to_ascii_lowercase().as_str() {
+                "larp" => Reader::Larp,
+                "steam" | "steam_input" => Reader::Steam,
+                _ => return false,
+            };
+            true
+        });
         take("steam_invert_y", &mut |v| match v.trim() {
             "1" | "true" | "on" => {
                 config.invert_y = true;
@@ -511,6 +534,7 @@ mod tests {
         assert_eq!(config.grips[2].buttons, LEFT_STICK | RIGHT_STICK, "L5 focuses (L3 + R3)");
         assert_eq!(config.grips[3].buttons, B, "R5 crouches (B)");
         assert_eq!(config.gyro, Gyro::Aim, "the gyro aims while aiming only");
+        assert_eq!(config.reader, Reader::Larp, "larp reads the controller, Steam started or not");
         assert!(config.turns_camera());
     }
 
@@ -530,6 +554,7 @@ mod tests {
             ("steam_invert_y", "1"),
             ("steam_rumble_strength", "0.5"),
             ("steam_rumble_mix", "1.5"),
+            ("steam_reader", "steam_input"),
         ]));
         assert_eq!(config.grips[0], Binding::buttons(X));
         assert!(config.grips[1].right_trigger);
@@ -544,6 +569,7 @@ mod tests {
         assert!(config.invert_y);
         assert_eq!(config.rumble_strength, 0.5);
         assert_eq!(config.rumble_mix, 0.8, "out of range keeps the default");
+        assert_eq!(config.reader, Reader::Steam);
         assert_eq!(
             refused,
             ["steam_l5 = jump", "steam_trackpad_sensitivity = 99", "steam_rumble_mix = 1.5"]

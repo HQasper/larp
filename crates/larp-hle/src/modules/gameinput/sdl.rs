@@ -29,7 +29,7 @@
 //! when the DLL has it). Those go through `super::steamcontroller`; its
 //! left trackpad click is not the View button another pad's touchpad is.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
@@ -43,7 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use larp_core::steampad::{self, Family};
 
-use super::steamcontroller::{self, Extras, Mapper};
+use super::steamcontroller::{self, Extras, Mapper, Reader};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, devices, host, lock, steaminput,
@@ -142,6 +142,13 @@ const HINTS: [(&CStr, &CStr); 3] = [
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
 ];
 
+/// SDL's list of devices to leave alone, which Steam sets for a game it starts.
+const IGNORE_DEVICES: &CStr = c"SDL_GAMECONTROLLER_IGNORE_DEVICES";
+/// SDL's Steam Controller drivers (on unless set off).
+const HIDAPI_STEAM: &CStr = c"SDL_JOYSTICK_HIDAPI_STEAM";
+/// `SDL_HINT_OVERRIDE`: beats the environment variable of the same name.
+const SDL_HINT_OVERRIDE: c_int = 2;
+
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
@@ -170,6 +177,8 @@ api! {
     get_version: c"SDL_GetVersion" => unsafe extern "C" fn() -> c_int,
     set_main_ready: c"SDL_SetMainReady" => unsafe extern "C" fn(),
     set_hint: c"SDL_SetHint" => unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
+    set_hint_with_priority: c"SDL_SetHintWithPriority" => unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> bool,
+    get_hint: c"SDL_GetHint" => unsafe extern "C" fn(*const c_char) -> *const c_char,
     init: c"SDL_Init" => unsafe extern "C" fn(u32) -> bool,
     quit: c"SDL_Quit" => unsafe extern "C" fn(),
     get_error: c"SDL_GetError" => unsafe extern "C" fn() -> *const c_char,
@@ -187,6 +196,8 @@ api! {
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
     get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_vendor_for_id: c"SDL_GetGamepadVendorForID" => unsafe extern "C" fn(u32) -> u16,
+    get_gamepad_product_for_id: c"SDL_GetGamepadProductForID" => unsafe extern "C" fn(u32) -> u16,
     gamepad_has_sensor: c"SDL_GamepadHasSensor" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     set_gamepad_sensor_enabled: c"SDL_SetGamepadSensorEnabled" => unsafe extern "C" fn(Gamepad, c_int, bool) -> bool,
     get_gamepad_sensor_data: c"SDL_GetGamepadSensorData" => unsafe extern "C" fn(Gamepad, c_int, *mut f32, c_int) -> bool,
@@ -302,6 +313,79 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+/// When Steam starts a game, it names the devices it reads for the game in
+/// SDL's ignore list, the Steam Controller (2026) among them, and SDL then
+/// sees only Steam's emulated pad for it. For larp to read the controller
+/// itself (`steam_reader = larp`), it comes off that list (an override, as
+/// Steam's list is an environment variable, which beats a normal hint), and
+/// Steam's emulated pad for it is left out ([`place`]). Steam may also have
+/// SDL's Steam Controller drivers off; they go back on.
+///
+/// # Safety
+/// On the thread that calls SDL, before `SDL_Init`.
+unsafe fn unhide_steam_controller(api: &Api) {
+    // SAFETY: the caller's; a terminated name.
+    let list = unsafe { text((api.get_hint)(IGNORE_DEVICES.as_ptr())) };
+    match steampad::ignore_list_without_steam_controller_2026(&list).and_then(|kept| Some((CString::new(kept.clone()).ok()?, kept))) {
+        Some((value, kept)) => {
+            // SAFETY: as above; a terminated value.
+            let set = unsafe { (api.set_hint_with_priority)(IGNORE_DEVICES.as_ptr(), value.as_ptr(), SDL_HINT_OVERRIDE) };
+            tracing::info!(
+                steams = %list,
+                now = %kept,
+                set,
+                "host pads: started by Steam: the Steam Controller (2026) is taken off SDL's ignore list, for larp to \
+                 read it itself (steam_reader = larp)"
+            );
+        }
+        None => tracing::info!(
+            steams = %list,
+            "host pads: started by Steam: SDL's ignore list does not name the Steam Controller (2026)"
+        ),
+    }
+    // SAFETY: as above.
+    let drivers = unsafe { text((api.get_hint)(HIDAPI_STEAM.as_ptr())) };
+    if matches!(drivers.trim(), "0" | "false") {
+        // SAFETY: as above.
+        let set = unsafe { (api.set_hint_with_priority)(HIDAPI_STEAM.as_ptr(), c"1".as_ptr(), SDL_HINT_OVERRIDE) };
+        tracing::info!(set, "host pads: started by Steam: SDL's Steam Controller drivers back on (Steam had them off)");
+    }
+}
+
+/// Where a pad SDL just opened goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    /// A free slot.
+    Slot(usize),
+    /// The slot of Steam's emulated pad for the Steam Controller (2026),
+    /// which the controller itself takes over.
+    Replace(usize),
+    /// Not used: Steam's emulated pad for a Steam Controller (2026) larp
+    /// reads itself.
+    LeaveOut,
+    /// No slot free.
+    Full,
+}
+
+/// Where a pad goes: `open` holds, per slot, the family of the pad there and
+/// whether it is Steam's emulated one; `new` the same for the pad. With
+/// `larp_reads` the Steam Controller (2026) itself wins over Steam's emulated
+/// pad for it: it takes that pad's slot (so the title keeps its pad where it
+/// was), and an emulated one coming after it is left out.
+fn place(open: &[Option<(Family, bool)>; PADS], new: (Family, bool), larp_reads: bool) -> Placement {
+    const IT: Family = Family::SteamController2026;
+    if larp_reads && new.0 == IT {
+        let (family, emulated) = new;
+        if emulated && open.iter().flatten().any(|&(f, e)| f == family && !e) {
+            return Placement::LeaveOut;
+        }
+        if !emulated && let Some(slot) = open.iter().position(|pad| *pad == Some((IT, true))) {
+            return Placement::Replace(slot);
+        }
+    }
+    open.iter().position(Option::is_none).map_or(Placement::Full, Placement::Slot)
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
@@ -384,7 +468,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
 }
 
 /// SDL loaded, its hints set and its gamepads started.
-fn sdl() -> Result<(Api, Newer, String), String> {
+fn sdl(larp_reads: bool) -> Result<(Api, Newer, String), String> {
     let (api, newer, path) = Api::load()?;
     // SAFETY: SDL's functions, called on the one thread that calls SDL, with
     // terminated strings.
@@ -393,6 +477,9 @@ fn sdl() -> Result<(Api, Newer, String), String> {
         (api.set_main_ready)();
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        if larp_reads && steaminput::started_by_steam() {
+            unhide_steam_controller(&api);
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
@@ -421,6 +508,8 @@ struct Pad {
     gamepad: Gamepad,
     name: String,
     family: Family,
+    /// Steam Input's emulated pad (SDL knows its Steam handle).
+    emulated: bool,
     /// What the Steam Controller (2026) gives besides, for one.
     steam: Option<Steam>,
     /// The state last written to the snapshot.
@@ -476,7 +565,8 @@ impl Steam {
         );
         if steaminput::started_by_steam() {
             tracing::info!(
-                "host pads: started by Steam with Steam Input off for this game: larp reads the controller itself"
+                "host pads: started by Steam: larp reads the controller itself (steam_reader = larp); Steam's layout for \
+                 the game should send no keys or mouse moves (a plain gamepad layout), or the game gets them too"
             );
         } else if steaminput::steam_running() {
             tracing::warn!(
@@ -632,6 +722,12 @@ struct Thread<'a> {
     changes: [u32; PADS],
     /// Pads SDL did not open, not tried again while it lists them.
     refused: Vec<u32>,
+    /// Whether larp reads a Steam Controller (2026) itself rather than
+    /// Steam's emulated pad for it (`steam_reader`).
+    larp_reads: bool,
+    /// Steam's emulated pads left out while larp reads the controller
+    /// itself, not opened again while SDL lists them (until it goes).
+    left_out: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
 }
@@ -639,7 +735,9 @@ struct Thread<'a> {
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
 /// ticks for as long as the process runs.
 fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
-    let (api, newer, what) = match sdl() {
+    let steam_config = steamcontroller::config();
+    let larp_reads = steam_config.reader == Reader::Larp;
+    let (api, newer, what) = match sdl(larp_reads) {
         Ok(started) => started,
         Err(why) => {
             let _ = ready.send(Err(why));
@@ -652,11 +750,13 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         api,
         newer,
         version,
-        steam_config: steamcontroller::config(),
+        steam_config,
         shared,
         pads: [const { None }; PADS],
         changes: [0; PADS],
         refused: Vec::new(),
+        larp_reads,
+        left_out: Vec::new(),
         rumble_refused: false,
     };
     // The first poll sees the pads there are.
@@ -695,19 +795,38 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, family = pad.family.name(), "host pads: disconnected: {}", pad.name);
+            if pad.family == Family::SteamController2026 && !pad.emulated {
+                // Steam's emulated pad may stand in again.
+                self.left_out.clear();
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
+        self.left_out.retain(|id| listed.contains(id));
         for id in listed {
-            if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
+            if self.refused.contains(&id)
+                || self.left_out.contains(&id)
+                || self.pads.iter().flatten().any(|p| p.id == id)
+            {
                 continue;
             }
-            let Some(slot) = self.pads.iter().position(Option::is_none) else {
-                return;
-            };
+            if self.pads.iter().all(Option::is_some) {
+                // Full: only the Steam Controller (2026) itself may come in,
+                // in the slot of Steam's emulated pad for it.
+                // SAFETY: an id SDL listed.
+                let ids = unsafe {
+                    ((self.api.get_gamepad_vendor_for_id)(id), (self.api.get_gamepad_product_for_id)(id))
+                };
+                let replaceable = self.larp_reads
+                    && steampad::family(ids.0, ids.1) == Family::SteamController2026
+                    && self.pads.iter().flatten().any(|p| p.family == Family::SteamController2026 && p.emulated);
+                if !replaceable {
+                    return;
+                }
+            }
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
             if gamepad.is_null() {
@@ -728,25 +847,65 @@ impl Thread<'_> {
                 )
             };
             let family = steampad::family(vendor, product);
+            // SAFETY: an open gamepad.
+            let emulated = self.newer.steam_handle.is_some_and(|handle| unsafe { handle(gamepad) } != 0);
+            let open = std::array::from_fn(|slot| self.pads[slot].as_ref().map(|p| (p.family, p.emulated)));
+            let placement = place(&open, (family, emulated), self.larp_reads);
+            let slot = match placement {
+                Placement::Slot(slot) => slot,
+                Placement::Replace(slot) => {
+                    if let Some(old) = self.pads[slot].take() {
+                        tracing::info!(
+                            slot,
+                            "host pads: Steam's emulated pad for the Steam Controller (2026) is left out: larp reads \
+                             the controller itself (steam_reader = larp)"
+                        );
+                        // SAFETY: an open gamepad, closed once.
+                        unsafe { (self.api.close_gamepad)(old.gamepad) };
+                        self.left_out.push(old.id);
+                    }
+                    slot
+                }
+                Placement::LeaveOut | Placement::Full => {
+                    if placement == Placement::LeaveOut {
+                        tracing::info!(
+                            "host pads: Steam's emulated pad for the Steam Controller (2026) is left out: larp reads \
+                             the controller itself (steam_reader = larp)"
+                        );
+                        self.left_out.push(id);
+                    }
+                    // SAFETY: an open gamepad, closed once.
+                    unsafe { (self.api.close_gamepad)(gamepad) };
+                    continue;
+                }
+            };
             tracing::info!(
                 slot,
                 ids = format_args!("{vendor:04x}:{product:04x}"),
                 family = family.name(),
+                emulated,
                 "host pads: connected: {name}"
             );
-            // SAFETY: an open gamepad.
-            let through_steam = self.newer.steam_handle.is_some_and(|handle| unsafe { handle(gamepad) } != 0);
-            let steam = match (family, through_steam) {
+            let steam = match (family, emulated) {
                 (Family::SteamController2026, false) => {
                     Some(Steam::open(&self.api, &self.newer, self.version, gamepad, slot))
                 }
                 (Family::SteamController2026, true) => {
-                    tracing::info!(
-                        slot,
-                        "host pads: Steam Controller (2026) through Steam Input: an emulated Xbox pad, without its rear \
-                         buttons, trackpads or gyro, which do what the Steam Input layout makes of them (larp's \
-                         steam_* settings do not apply); turn Steam Input off for this game to have larp read them"
-                    );
+                    if self.larp_reads {
+                        tracing::info!(
+                            slot,
+                            "host pads: Steam Controller (2026) through Steam Input for now: SDL does not see the \
+                             controller itself (yet); until it does, its rear buttons, trackpads and gyro do what the \
+                             Steam Input layout makes of them"
+                        );
+                    } else {
+                        tracing::info!(
+                            slot,
+                            "host pads: Steam Controller (2026) through Steam Input (steam_reader = steam): an \
+                             emulated Xbox pad, its rear buttons, trackpads and gyro do what the Steam Input layout \
+                             makes of them (larp's other steam_* settings do not apply)"
+                        );
+                    }
                     None
                 }
                 _ => None,
@@ -756,6 +915,7 @@ impl Thread<'_> {
                 gamepad,
                 name,
                 family,
+                emulated,
                 steam,
                 state: PadState::default(),
                 rumble: None,
@@ -948,5 +1108,30 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn the_steam_controller_itself_wins_over_steams_emulated_pad_for_it() {
+        const SC: Family = Family::SteamController2026;
+        let none = [None; PADS];
+        // Steam's emulated pad first (SDL listed it before the controller):
+        // it stands in, then the controller takes over its slot.
+        assert_eq!(place(&none, (SC, true), true), Placement::Slot(0));
+        let emulated_in_0 = [Some((SC, true)), None, None, None];
+        assert_eq!(place(&emulated_in_0, (SC, false), true), Placement::Replace(0));
+        // The controller first: Steam's emulated pad is left out.
+        let real_in_0 = [Some((SC, false)), None, None, None];
+        assert_eq!(place(&real_in_0, (SC, true), true), Placement::LeaveOut);
+        // steam_reader = steam: both are pads as any other.
+        assert_eq!(place(&emulated_in_0, (SC, false), false), Placement::Slot(1));
+        assert_eq!(place(&real_in_0, (SC, true), false), Placement::Slot(1));
+        // Other pads, and Steam's emulated pads for them, take free slots.
+        assert_eq!(place(&real_in_0, (Family::Xbox, true), true), Placement::Slot(1));
+        let full = [Some((Family::Xbox, false)); PADS];
+        assert_eq!(place(&full, (Family::PlayStation, false), true), Placement::Full);
+        // Full, but the controller replaces Steam's emulated pad for it.
+        let mut full_with_emulated = full;
+        full_with_emulated[2] = Some((SC, true));
+        assert_eq!(place(&full_with_emulated, (SC, false), true), Placement::Replace(2));
     }
 }

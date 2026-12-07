@@ -220,6 +220,28 @@ pub fn virtual_gamepad_info(text: &str) -> Vec<GamepadInfo> {
     slots
 }
 
+/// SDL's list of devices to leave alone (`SDL_GAMECONTROLLER_IGNORE_DEVICES`:
+/// `0xVVVV/0xPPPP` entries, comma separated, numbers as C's `strtoul` reads
+/// them), as Steam sets it for a game it starts, without the Steam Controller
+/// (2026)'s own entries, so that SDL reads that controller itself. `None`
+/// when the list names none of them, or is a file (`@path`), left as it is.
+pub fn ignore_list_without_steam_controller_2026(list: &str) -> Option<String> {
+    if list.trim_start().starts_with('@') {
+        return None;
+    }
+    let is_it = |entry: &str| {
+        let Some((vendor, product)) = entry.split_once('/') else {
+            return false;
+        };
+        let ids = c_number(vendor).zip(c_number(product));
+        ids.and_then(|(v, p)| Some((u16::try_from(v).ok()?, u16::try_from(p).ok()?)))
+            .is_some_and(|(v, p)| family(v, p) == Family::SteamController2026)
+    };
+    let entries: Vec<&str> = list.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
+    let kept: Vec<&str> = entries.iter().copied().filter(|e| !is_it(e)).collect();
+    (kept.len() != entries.len()).then(|| kept.join(","))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +336,22 @@ mod tests {
         assert!(virtual_gamepad_info("VID=0x28de\nno section\n").is_empty());
         assert_eq!(c_number("010"), Some(8));
         assert_eq!(c_number("nope"), None);
+    }
+
+    #[test]
+    fn steams_ignore_list_loses_only_the_steam_controller_2026() {
+        let list = "0x28de/0x1302, 0x045e/0x028e,0x28DE/0x1304,0x054c/0x0ce6,0x28de/0x1102";
+        assert_eq!(
+            ignore_list_without_steam_controller_2026(list).as_deref(),
+            Some("0x045e/0x028e,0x054c/0x0ce6,0x28de/0x1102"),
+            "the Xbox and PlayStation pads and the 2015 controller stay left alone"
+        );
+        // Decimal ids, as strtoul reads them too.
+        assert_eq!(ignore_list_without_steam_controller_2026("10462/4867").as_deref(), Some(""));
+        // Nothing of it in the list, an empty list, a file: unchanged.
+        assert_eq!(ignore_list_without_steam_controller_2026("0x045e/0x028e"), None);
+        assert_eq!(ignore_list_without_steam_controller_2026(""), None);
+        assert_eq!(ignore_list_without_steam_controller_2026("@C:/steam/ignore.txt"), None);
+        assert_eq!(ignore_list_without_steam_controller_2026("junk,0x28de"), None);
     }
 }
