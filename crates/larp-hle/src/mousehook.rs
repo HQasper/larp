@@ -17,6 +17,12 @@
 //! the title has not asked for the camera lately (menus, the map), the mouse
 //! goes to the right stick as before. Nothing is hooked unless the hook's
 //! prologue matches that build's bytes.
+//!
+//! The same hook turns the camera for the Steam Controller (2026)'s gyro and
+//! right trackpad read through SDL3 (`gameinput::steamcontroller`, radians
+//! given to [`add_turn`]), whether or not the mouse is captured, and is placed
+//! for them too when the mouse camera is not wanted; [`active`] still says
+//! only whether the mouse turns the camera.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -63,6 +69,12 @@ static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
 /// Mouse counts not yet given to the camera.
 static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// The Steam Controller's camera turn not yet given (radians: heading, pitch).
+static TURN: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
+/// The settings menu or the pipeline warm-up holds the input back now.
+static INPUT_HELD: AtomicBool = AtomicBool::new(false);
+/// The hook is in and the mouse turns the camera through it.
+static MOUSE: AtomicBool = AtomicBool::new(false);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
@@ -124,7 +136,59 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
 
 /// Whether the direct 1:1 mouse camera hook is installed (`LARP_MOUSE_CAMERA=direct`).
 pub fn active() -> bool {
+    MOUSE.load(Ordering::Acquire)
+}
+
+/// Whether the hook is in for the Steam Controller's gyro and trackpad.
+pub fn turns() -> bool {
     BASE.load(Ordering::Acquire) != 0
+}
+
+/// A camera turn in radians (heading left positive, pitch up positive), from
+/// the Steam Controller's gyro or right trackpad. Dropped while the title has
+/// not asked for the camera lately (menus, the map), so the view does not
+/// jump afterwards.
+pub fn add_turn(heading: f32, pitch: f32) {
+    if BASE.load(Ordering::Relaxed) == 0 || !(heading.is_finite() && pitch.is_finite()) {
+        return;
+    }
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    if last == 0 || now_us().saturating_sub(last) >= LIVE_US {
+        return;
+    }
+    let mut turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    turn.0 += heading;
+    turn.1 += pitch;
+}
+
+/// Whether the settings menu or the pipeline warm-up holds the input back,
+/// from the input poll: no gyro or trackpad turn then.
+pub fn set_input_held(held: bool) {
+    INPUT_HELD.store(held, Ordering::Relaxed);
+}
+
+/// `(block, when, heading, pitch)` of the last turn handed out, for the
+/// second camera, as [`BLEND_LATCH`] for the mouse.
+static TURN_LATCH: Mutex<(usize, u64, f32, f32)> = Mutex::new((0, 0, 0.0, 0.0));
+
+/// The Steam Controller's turn since the last hand-out, repeated for the
+/// second camera that asks within [`BLEND_US`]; nothing while a wheel is
+/// open (`wheel`, asked only when there is a turn) or the input is held back.
+fn take_turn(block: usize, wheel: &dyn Fn() -> bool) -> (f32, f32) {
+    let now = now_us();
+    let mut latch = TURN_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_block, last_us, last_h, last_p) = *latch;
+    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
+        return (last_h, last_p);
+    }
+    let turn = std::mem::take(&mut *TURN.lock().unwrap_or_else(|e| e.into_inner()));
+    let turn = if turn == (0.0, 0.0) || INPUT_HELD.load(Ordering::Relaxed) || wheel() {
+        (0.0, 0.0)
+    } else {
+        turn
+    };
+    *latch = (block, now, turn.0, turn.1);
+    turn
 }
 
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
@@ -146,7 +210,7 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
+    if MOUSE.load(Ordering::Relaxed) {
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
     }
@@ -162,7 +226,7 @@ pub fn clear_motion() {
 /// title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
+    if !MOUSE.load(Ordering::Relaxed) || mouse::right_stick_mouse_active() {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
@@ -205,17 +269,24 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mouse::mouse_captured() {
+    let mouse_on = MOUSE.load(Ordering::Relaxed);
+    let wheel = || cached_radial_wheel_active() || mouse::right_stick_mouse_active();
+    let (dx, dy) = if !mouse_on || !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
-        return;
-    }
-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+        (0, 0)
+    } else if wheel() {
         clear_motion();
-        return;
-    }
-    let (dx, dy) = take_motion(block as usize);
-    if dx == 0 && dy == 0 {
+        (0, 0)
+    } else {
+        take_motion(block as usize)
+    };
+    let (turn_h, turn_p) = if BASE.load(Ordering::Relaxed) != 0 {
+        take_turn(block as usize, &wheel)
+    } else {
+        (0.0, 0.0)
+    };
+    if dx == 0 && dy == 0 && turn_h == 0.0 && turn_p == 0.0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -231,8 +302,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -(dx as f32) * sens * sx + turn_h * sx;
+            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy + turn_p * sy;
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
@@ -338,7 +409,8 @@ pub fn is_radial_wheel_active() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !*WANTED {
+    let pad = crate::modules::gameinput::steam_controller_turns_wanted();
+    if !*WANTED && !pad {
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
@@ -358,15 +430,19 @@ pub unsafe fn install(base: usize) {
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
+    MOUSE.store(*WANTED, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
             radians_per_count = *CAMERA_SENS,
-            "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct)"
+            mouse = *WANTED,
+            steam_controller = pad,
+            "mouse camera: direct 1:1 camera hook installed (mouse: LARP_MOUSE_CAMERA=direct; Steam Controller gyro / trackpad)"
         ),
         Err(e) => {
             BASE.store(0, Ordering::Release);
+            MOUSE.store(false, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
     }
@@ -374,7 +450,43 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::*;
+
+    /// The one test that touches the hook's statics (tests run in parallel).
+    #[test]
+    fn steam_controller_turns_reach_the_camera_once_and_never_while_held_or_in_a_wheel() {
+        let no_wheel = || false;
+        // No hook: a turn goes nowhere.
+        add_turn(0.5, 0.5);
+        assert_eq!(*TURN.lock().unwrap(), (0.0, 0.0));
+        BASE.store(0x1_4000_0000, Ordering::Relaxed);
+        // The title has not asked for the camera lately (a menu): dropped.
+        LAST_LOOK_US.store(0, Ordering::Relaxed);
+        add_turn(0.5, 0.5);
+        assert_eq!(*TURN.lock().unwrap(), (0.0, 0.0));
+        // In play: turns add up and are handed out once.
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        add_turn(0.25, -0.125);
+        add_turn(0.25, -0.125);
+        add_turn(f32::NAN, 1.0);
+        assert_eq!(take_turn(1, &no_wheel), (0.5, -0.25));
+        // The second camera asking at once gets the same turn (the hand-out's time put
+        // ahead, so a busy machine cannot miss the window); the first asking again gets none.
+        TURN_LATCH.lock().unwrap().1 = u64::MAX;
+        assert_eq!(take_turn(2, &no_wheel), (0.5, -0.25));
+        *TURN_LATCH.lock().unwrap() = (0, 0, 0.0, 0.0);
+        assert_eq!(take_turn(1, &no_wheel), (0.0, 0.0));
+        // Held back (the settings menu) or a wheel open: the turn is dropped, not kept for later.
+        add_turn(0.5, 0.0);
+        set_input_held(true);
+        assert_eq!(take_turn(1, &no_wheel), (0.0, 0.0));
+        set_input_held(false);
+        assert_eq!(take_turn(1, &no_wheel), (0.0, 0.0));
+        add_turn(0.5, 0.0);
+        assert_eq!(take_turn(1, &|| true), (0.0, 0.0));
+        assert_eq!(take_turn(1, &no_wheel), (0.0, 0.0));
+        BASE.store(0, Ordering::Relaxed);
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

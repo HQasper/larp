@@ -142,6 +142,25 @@ fn redraw(controls: &'static [PadControl]) -> Option<Redraw> {
     })
 }
 
+/// What an icon becomes for the Steam Controller (2026). Its face buttons
+/// are A, B, X and Y where an Xbox pad has them, and its View and Menu
+/// buttons, d-pad and sticks are an Xbox pad's too: those icons keep the
+/// title's pictures. Its shoulders, triggers and stick clicks are named
+/// L1, R1, L2, R2, L3 and R3 (Steam Input's action origins for the
+/// controller, and Steam's own glyphs of it), drawn as on a PlayStation pad.
+fn steam_controller_redraw(controls: &'static [PadControl]) -> Option<Redraw> {
+    use PadControl as C;
+    Some(match controls {
+        [C::LeftShoulder] => Redraw::Bumper("L1"),
+        [C::RightShoulder] => Redraw::Bumper("R1"),
+        [C::LeftTrigger] => Redraw::Trigger("L2"),
+        [C::RightTrigger] => Redraw::Trigger("R2"),
+        [C::LeftStick] => Redraw::Stick("L3"),
+        [C::RightStick] => Redraw::Stick("R3"),
+        _ => return None,
+    })
+}
+
 /// Twice the signed area of a polygon: above zero when it runs clockwise
 /// on the screen (y down).
 fn turning(points: &[Twips]) -> f64 {
@@ -735,6 +754,31 @@ pub(crate) fn playstation(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    draw(movie, glyph, redraw, "PlayStation")
+}
+
+/// `movie` with the Steam Controller (2026)'s names in the known icons
+/// whose names differ from an Xbox pad's ([`steam_controller_redraw`]),
+/// the lettering drawn with `glyph`'s outlines.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws the symbols")
+)]
+pub(crate) fn steam_controller(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    draw(movie, glyph, steam_controller_redraw, "Steam Controller")
+}
+
+/// `movie` with each known icon that `mapping` names redrawn; `pad` names
+/// the pad in the log.
+fn draw(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    mapping: fn(&'static [PadControl]) -> Option<Redraw>,
+    pad: &str,
+) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     let glyphs: HashMap<char, Glyph> = "LR123"
         .chars()
@@ -754,7 +798,7 @@ pub(crate) fn playstation(
     let bodies: Vec<ShapeBody> = icons
         .iter()
         .filter_map(|(number, shapes)| {
-            let redraw = redraw(controls(*number)?)?;
+            let redraw = mapping(controls(*number)?)?;
             // What each redrawn icon was made of, once (the title reads the movie once): a
             // shape drawn in a colour that does not suit it is found from here.
             let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
@@ -764,7 +808,7 @@ pub(crate) fn playstation(
                 shapes = shapes.len(),
                 back = ?colour(shapes.first()),
                 front = ?colour(shapes.last()),
-                "prompts: PlayStation icon"
+                "prompts: {pad} icon"
             );
             redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
         })
@@ -785,7 +829,8 @@ mod tests {
     use super::super::{Glyph, ICONS, Refusal, controls};
     use super::{
         Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, ring,
-        rounded, rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
+        rounded, rounded_box, steam_controller, steam_controller_redraw, symbol, tag_fill,
+        touchpad, triangle_corners, turning,
     };
 
     const WHITE: [u8; 4] = [0xFF; 4];
@@ -902,6 +947,48 @@ mod tests {
             look(&redrawn, front(PadControl::A)).unwrap().rgba,
             Some(LETTERS)
         );
+    }
+
+    #[test]
+    fn the_steam_controller_renames_only_its_shoulders_triggers_and_stick_clicks() {
+        use PadControl as C;
+        let original = title_like();
+
+        let redrawn = steam_controller(&original, &square).unwrap();
+
+        let renamed = [
+            C::LeftShoulder,
+            C::RightShoulder,
+            C::LeftTrigger,
+            C::RightTrigger,
+            C::LeftStick,
+            C::RightStick,
+        ];
+        for (number, shapes) in known_icons() {
+            let controls = controls(number).unwrap();
+            let changed = shapes
+                .iter()
+                .filter(|&&shape| look(&original, shape) != look(&redrawn, shape))
+                .count();
+            if controls.len() == 1 && renamed.contains(&controls[0]) {
+                assert!(changed > 0, "icon {number} ({controls:?})");
+            } else {
+                // A, B, X, Y, View, Menu, the d-pad and the sticks' directions are
+                // the Steam Controller's as they are an Xbox pad's.
+                assert_eq!(changed, 0, "icon {number} ({controls:?})");
+            }
+        }
+        // The names are a PlayStation pad's, drawn the same way; nothing else is named.
+        for (number, _) in known_icons() {
+            let controls = controls(number).unwrap();
+            let expected = (controls.len() == 1 && renamed.contains(&controls[0]))
+                .then(|| redraw(controls))
+                .flatten();
+            assert_eq!(steam_controller_redraw(controls), expected, "icon {number}");
+        }
+        assert_eq!(steam_controller_redraw(&[C::LeftShoulder]), Some(Redraw::Bumper("L1")));
+        assert_eq!(steam_controller_redraw(&[C::RightTrigger]), Some(Redraw::Trigger("R2")));
+        assert_eq!(steam_controller_redraw(&[C::RightStick]), Some(Redraw::Stick("R3")));
     }
 
     #[test]

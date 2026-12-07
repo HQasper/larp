@@ -21,6 +21,13 @@
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
+//!
+//! A Steam Controller (2026) (SDL's `steam_triton` driver, SDL 3.4) gives
+//! more than an Xbox pad: its grip buttons and gyro, and from SDL 3.4.10
+//! its trackpads, their clicks, Grip Sense and the sticks' touch (as extra
+//! buttons; SDL 3.6 moves the touches to its capacitive-sense API, used
+//! when the DLL has it). Those go through `super::steamcontroller`; its
+//! left trackpad click is not the View button another pad's touchpad is.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -34,9 +41,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
+use larp_core::steampad::{self, Family};
+
+use super::steamcontroller::{self, Extras, Mapper};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, devices, host, lock, steaminput,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -53,6 +63,7 @@ const RUMBLE_HOLD_MS: u32 = 2000;
 const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
+#[cfg(test)]
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
@@ -78,6 +89,42 @@ const BUTTONS: [(c_int, u32); 15] = [
     (14, RIGHT),
     (20, VIEW), // touchpad click
 ];
+/// [`BUTTONS`] for a Steam Controller (2026): its left trackpad's click,
+/// which SDL names the touchpad button, is the trackpad's
+/// (`super::steamcontroller`), not View.
+const STEAM_BUTTONS: [(c_int, u32); 14] = {
+    let mut table = [(0, 0); 14];
+    let mut at = 0;
+    while at < 14 {
+        table[at] = BUTTONS[at];
+        at += 1;
+    }
+    table
+};
+const _: () = assert!(BUTTONS[14].0 == TOUCHPAD);
+
+/// The Steam Controller (2026)'s own `SDL_GamepadButton`s (SDL 3.4.10 to
+/// 3.5; SDL 3.4.0 to 3.4.8 name its grips only): grips R4, L4, R5, L5, the
+/// left and right trackpad clicks, then the left and right sticks' touch
+/// and the left and right grips' touch (Grip Sense).
+const RIGHT_PADDLE1: c_int = 16;
+const LEFT_PADDLE1: c_int = 17;
+const RIGHT_PADDLE2: c_int = 18;
+const LEFT_PADDLE2: c_int = 19;
+const TOUCHPAD: c_int = 20;
+const MISC2: c_int = 21;
+const MISC3: c_int = 22;
+const MISC4: c_int = 23;
+const MISC5: c_int = 24;
+const MISC6: c_int = 25;
+/// The SDL version from which the touches are those buttons.
+const TOUCH_BUTTONS_SINCE: c_int = 3_004_010;
+/// `SDL_SensorType`'s gyroscope.
+const SDL_SENSOR_GYRO: c_int = 2;
+/// `SDL_GamepadCapSenseType` (SDL 3.6): left stick, right stick, left
+/// grip, right grip.
+const CAPSENSE: [c_int; 4] = [0, 1, 2, 3];
+
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
 
@@ -138,21 +185,30 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
+    gamepad_has_sensor: c"SDL_GamepadHasSensor" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
+    set_gamepad_sensor_enabled: c"SDL_SetGamepadSensorEnabled" => unsafe extern "C" fn(Gamepad, c_int, bool) -> bool,
+    get_gamepad_sensor_data: c"SDL_GetGamepadSensorData" => unsafe extern "C" fn(Gamepad, c_int, *mut f32, c_int) -> bool,
+    get_num_gamepad_touchpads: c"SDL_GetNumGamepadTouchpads" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_touchpad_finger: c"SDL_GetGamepadTouchpadFinger" => unsafe extern "C" fn(Gamepad, c_int, c_int, *mut bool, *mut f32, *mut f32, *mut f32) -> bool,
+}
+
+/// SDL functions newer than SDL 3.4: `None` in a DLL without them.
+#[derive(Default)]
+struct Newer {
+    /// `SDL_GamepadHasCapSense`, `SDL_GetGamepadCapSense` (SDL 3.6).
+    cap_sense: Option<(
+        unsafe extern "C" fn(Gamepad, c_int) -> bool,
+        unsafe extern "C" fn(Gamepad, c_int) -> bool,
+    )>,
 }
 
 impl Api {
     /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, and its
     /// path.
-    fn load() -> Result<(Api, PathBuf), String> {
-        let folder = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
-            Some(folder) => PathBuf::from(folder),
-            None => std::env::current_exe()
-                .map_err(|e| format!("no SDL3.dll: the executable's folder is not known ({e})"))?
-                .parent()
-                .map(PathBuf::from)
-                .unwrap_or_default(),
-        };
-        let path = folder.join("SDL3.dll");
+    fn load() -> Result<(Api, Newer, PathBuf), String> {
+        let path = dll_path()?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
@@ -168,7 +224,20 @@ impl Api {
             unsafe { GetProcAddress(module, name.as_ptr().cast()) }
                 .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
         })?;
-        Ok((api, path))
+        // SAFETY: as above; each is SDL's export of that name, of that signature.
+        let find = |name: &CStr| unsafe { GetProcAddress(module, name.as_ptr().cast()) };
+        let newer = Newer {
+            cap_sense: find(c"SDL_GamepadHasCapSense").zip(find(c"SDL_GetGamepadCapSense")).map(|(has, get)| {
+                // SAFETY: SDL 3.6's exports of these names, of these signatures.
+                unsafe {
+                    (
+                        std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad, c_int) -> bool>(has),
+                        std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad, c_int) -> bool>(get),
+                    )
+                }
+            }),
+        };
+        Ok((api, newer, path))
     }
 
     /// SDL's message for the last error on this thread.
@@ -194,6 +263,25 @@ impl Api {
     }
 }
 
+/// Where `SDL3.dll` is looked for: `LARP_SDL_PATH`'s folder, else the
+/// executable's.
+fn dll_path() -> Result<PathBuf, String> {
+    let folder = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
+        Some(folder) => PathBuf::from(folder),
+        None => std::env::current_exe()
+            .map_err(|e| format!("no SDL3.dll: the executable's folder is not known ({e})"))?
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+    };
+    Ok(folder.join("SDL3.dll"))
+}
+
+/// Whether there is an `SDL3.dll` to load (it is not loaded here).
+pub(super) fn dll_present() -> bool {
+    dll_path().is_ok_and(|path| path.is_file())
+}
+
 /// A C string of SDL's, or "" for none.
 ///
 /// # Safety
@@ -215,6 +303,8 @@ struct Snapshot {
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    /// What kind of pad it is (by its USB ids).
+    family: Family,
 }
 
 /// Between the thread and the source.
@@ -235,8 +325,10 @@ impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         let Some(pad) = lock(&self.shared.pads)[slot] else {
             self.packets.gone(slot);
+            devices::set_family(slot, None);
             return None;
         };
+        devices::set_family(slot, Some(pad.family));
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
         Some(pad.state)
     }
@@ -285,8 +377,8 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
 }
 
 /// SDL loaded, its hints set and its gamepads started.
-fn sdl() -> Result<(Api, String), String> {
-    let (api, path) = Api::load()?;
+fn sdl() -> Result<(Api, Newer, String), String> {
+    let (api, newer, path) = Api::load()?;
     // SAFETY: SDL's functions, called on the one thread that calls SDL, with
     // terminated strings.
     unsafe {
@@ -313,7 +405,7 @@ fn sdl() -> Result<(Api, String), String> {
         version % 1000,
         path.display()
     );
-    Ok((api, what))
+    Ok((api, newer, what))
 }
 
 /// A pad SDL opened, in a slot.
@@ -321,9 +413,123 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
-    raw: Raw,
+    family: Family,
+    /// What the Steam Controller (2026) gives besides, for one.
+    steam: Option<Steam>,
+    /// The state last written to the snapshot.
+    state: PadState,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+}
+
+/// How SDL says whether a grip or a stick is touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Touches {
+    /// Its capacitive-sense API (SDL 3.6).
+    CapSense,
+    /// Buttons MISC3 to MISC6 (SDL 3.4.10 to 3.5).
+    Buttons,
+    /// Not at all (SDL 3.4.0 to 3.4.8).
+    None,
+}
+
+/// A Steam Controller (2026) SDL reads.
+struct Steam {
+    mapper: Mapper,
+    gyro: bool,
+    touchpads: c_int,
+    touches: Touches,
+    /// When it was last read.
+    read: Instant,
+}
+
+impl Steam {
+    /// Turns on what SDL can give of `gamepad` and says what that is.
+    fn open(api: &Api, newer: &Newer, version: c_int, gamepad: Gamepad, slot: usize) -> Steam {
+        // SAFETY: an open gamepad and SDL's sensor number.
+        let gyro = unsafe {
+            (api.gamepad_has_sensor)(gamepad, SDL_SENSOR_GYRO)
+                && (api.set_gamepad_sensor_enabled)(gamepad, SDL_SENSOR_GYRO, true)
+        };
+        // SAFETY: an open gamepad.
+        let touchpads = unsafe { (api.get_num_gamepad_touchpads)(gamepad) };
+        let touches = match newer.cap_sense {
+            // SAFETY: an open gamepad and SDL's capacitive-sense number.
+            Some((has, _)) if unsafe { has(gamepad, CAPSENSE[2]) } => Touches::CapSense,
+            Some(_) => Touches::None,
+            None if version >= TOUCH_BUTTONS_SINCE => Touches::Buttons,
+            None => Touches::None,
+        };
+        tracing::info!(
+            slot,
+            gyro,
+            touchpads,
+            ?touches,
+            "host pads: Steam Controller (2026): its grips, trackpads and gyro are read (controls.ini steam_*)"
+        );
+        if !steaminput::started_by_steam() && steaminput::steam_running() {
+            tracing::warn!(
+                "host pads: the Steam client is running and did not start this game: while its Desktop Layout \
+                 is on, Steam also turns this controller's input into keys and mouse moves, which the game then \
+                 reads twice (start the game from Steam, or quit Steam, or blank the Desktop Layout)"
+            );
+        }
+        if touches == Touches::None {
+            tracing::info!(
+                "host pads: this SDL3.dll does not say when the grips or sticks are touched (SDL 3.4.10 or newer does): \
+                 steam_gyro = grip or stick turns the gyro on while aiming (left trigger)"
+            );
+        }
+        Steam {
+            mapper: Mapper::default(),
+            gyro,
+            touchpads,
+            touches,
+            read: Instant::now(),
+        }
+    }
+
+    /// The controller's extra controls now.
+    fn extras(&self, api: &Api, newer: &Newer, gamepad: Gamepad) -> Extras {
+        // SAFETY: an open gamepad and SDL's button numbers.
+        let button = |button| unsafe { (api.get_gamepad_button)(gamepad, button) };
+        let finger = |touchpad: c_int| -> Option<[f32; 2]> {
+            if touchpad >= self.touchpads {
+                return None;
+            }
+            let (mut down, mut x, mut y, mut pressure) = (false, 0.0, 0.0, 0.0);
+            // SAFETY: an open gamepad, a touchpad it has, room for the answers.
+            let read = unsafe {
+                (api.get_gamepad_touchpad_finger)(gamepad, touchpad, 0, &mut down, &mut x, &mut y, &mut pressure)
+            };
+            (read && down).then_some([x, y])
+        };
+        let gyro = self.gyro.then(|| {
+            let mut values = [0f32; 3];
+            // SAFETY: an open gamepad, its gyro on, room for three values.
+            let read = unsafe { (api.get_gamepad_sensor_data)(gamepad, SDL_SENSOR_GYRO, values.as_mut_ptr(), 3) };
+            read.then_some(values)
+        });
+        let (stick_touch, grip_sense) = match (self.touches, newer.cap_sense) {
+            (Touches::CapSense, Some((_, get))) => {
+                // SAFETY: an open gamepad and SDL's capacitive-sense numbers.
+                let touched = |kind| unsafe { get(gamepad, kind) };
+                (Some([touched(CAPSENSE[0]), touched(CAPSENSE[1])]), Some([touched(CAPSENSE[2]), touched(CAPSENSE[3])]))
+            }
+            (Touches::Buttons, _) => (Some([button(MISC3), button(MISC4)]), Some([button(MISC5), button(MISC6)])),
+            _ => (None, None),
+        };
+        Extras {
+            grips: [button(LEFT_PADDLE1), button(RIGHT_PADDLE1), button(LEFT_PADDLE2), button(RIGHT_PADDLE2)],
+            left_click: button(TOUCHPAD),
+            right_click: button(MISC2),
+            left_touch: finger(0),
+            right_touch: finger(1),
+            gyro: gyro.flatten(),
+            grip_sense,
+            stick_touch,
+        }
+    }
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -333,19 +539,33 @@ struct Raw {
     axes: [i16; AXES],
 }
 
-fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
-    BUTTONS
+#[cfg(test)]
+fn buttons_from(pressed: impl FnMut(c_int) -> bool) -> u32 {
+    buttons_in(&BUTTONS, pressed)
+}
+
+fn buttons_in(table: &[(c_int, u32)], mut pressed: impl FnMut(c_int) -> bool) -> u32 {
+    table
         .iter()
         .filter(|&&(button, _)| pressed(button))
         .fold(0, |all, (_, bit)| all | bit)
 }
 
+/// What is down in `state`, in [`Packets`]' layout: XInput's button bits,
+/// the triggers past half way above them.
+fn down_of(state: &PadState) -> u32 {
+    u32::from(host::xinput_buttons(state.buttons))
+        | u32::from(state.left_trigger >= 0.5) << 16
+        | u32::from(state.right_trigger >= 0.5) << 17
+}
+
 impl Raw {
-    fn read(api: &Api, gamepad: Gamepad) -> Raw {
+    /// The pad's buttons as `table` maps them, and its axes.
+    fn read(api: &Api, gamepad: Gamepad, table: &[(c_int, u32)]) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
-                buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
+                buttons: buttons_in(table, |button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -377,6 +597,7 @@ impl Raw {
 
     /// What is down, in [`Packets`]' layout: XInput's button bits, the
     /// triggers past half way above them.
+    #[cfg(test)]
     fn down(&self) -> u32 {
         u32::from(host::xinput_buttons(self.buttons))
             | u32::from(self.axes[4] >= TRIGGER_DOWN) << 16
@@ -387,6 +608,11 @@ impl Raw {
 /// What the thread keeps across ticks.
 struct Thread<'a> {
     api: Api,
+    newer: Newer,
+    /// SDL's version, as `SDL_GetVersion` gives it.
+    version: c_int,
+    /// The Steam Controller (2026) settings of `controls.ini`.
+    steam_config: steamcontroller::Config,
     shared: &'a Shared,
     pads: [Option<Pad>; PADS],
     /// Per slot, the changes of its state seen, a pad coming counting as
@@ -401,15 +627,20 @@ struct Thread<'a> {
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
 /// ticks for as long as the process runs.
 fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
-    let (api, what) = match sdl() {
+    let (api, newer, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
             let _ = ready.send(Err(why));
             return;
         }
     };
+    // SAFETY: SDL's call, on its thread.
+    let version = unsafe { (api.get_version)() };
     let mut thread = Thread {
         api,
+        newer,
+        version,
+        steam_config: steamcontroller::config(),
         shared,
         pads: [const { None }; PADS],
         changes: [0; PADS],
@@ -451,7 +682,7 @@ impl Thread<'_> {
             if listed.contains(&pad.id) && unsafe { (self.api.gamepad_connected)(pad.gamepad) } {
                 continue;
             }
-            tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            tracing::info!(slot, family = pad.family.name(), "host pads: disconnected: {}", pad.name);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
@@ -476,22 +707,41 @@ impl Thread<'_> {
                 self.refused.push(id);
                 continue;
             }
-            // SAFETY: an open gamepad; its name or null.
-            let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
-            let raw = Raw::read(&self.api, gamepad);
-            self.pads[slot] = Some(Pad {
+            // SAFETY: an open gamepad; its name or null, its ids.
+            let (name, vendor, product) = unsafe {
+                (
+                    text((self.api.get_gamepad_name)(gamepad)),
+                    (self.api.get_gamepad_vendor)(gamepad),
+                    (self.api.get_gamepad_product)(gamepad),
+                )
+            };
+            let family = steampad::family(vendor, product);
+            tracing::info!(
+                slot,
+                ids = format_args!("{vendor:04x}:{product:04x}"),
+                family = family.name(),
+                "host pads: connected: {name}"
+            );
+            let steam = (family == Family::SteamController2026)
+                .then(|| Steam::open(&self.api, &self.newer, self.version, gamepad, slot));
+            let mut pad = Pad {
                 id,
                 gamepad,
                 name,
-                raw,
+                family,
+                steam,
+                state: PadState::default(),
                 rumble: None,
-            });
+            };
+            let (state, _) = read_pad(&self.api, &self.newer, &self.steam_config, &mut pad);
+            pad.state = state;
+            self.pads[slot] = Some(pad);
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
-                state: raw.state(),
-                down: raw.down(),
+                state,
+                down: down_of(&state),
                 changes: self.changes[slot],
+                family,
             });
         }
     }
@@ -503,14 +753,18 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
-            let raw = Raw::read(&self.api, pad.gamepad);
-            if raw != pad.raw {
-                pad.raw = raw;
+            let (state, turn) = read_pad(&self.api, &self.newer, &self.steam_config, pad);
+            if turn.heading != 0.0 || turn.pitch != 0.0 {
+                crate::mousehook::add_turn(turn.heading, turn.pitch);
+            }
+            if state != pad.state {
+                pad.state = state;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
-                    state: raw.state(),
-                    down: raw.down(),
+                    state,
+                    down: down_of(&state),
                     changes: self.changes[slot],
+                    family: pad.family,
                 });
             }
         }
@@ -572,6 +826,21 @@ impl Thread<'_> {
     }
 }
 
+/// A pad's state now, with a Steam Controller (2026)'s extra controls
+/// pressed as `config` binds them, and the camera turn they give.
+fn read_pad(api: &Api, newer: &Newer, config: &steamcontroller::Config, pad: &mut Pad) -> (PadState, steamcontroller::Turn) {
+    let table: &[(c_int, u32)] = if pad.steam.is_some() { &STEAM_BUTTONS } else { &BUTTONS };
+    let mut state = Raw::read(api, pad.gamepad, table).state();
+    let Some(steam) = pad.steam.as_mut() else {
+        return (state, steamcontroller::Turn::default());
+    };
+    let extras = steam.extras(api, newer, pad.gamepad);
+    let now = Instant::now();
+    let dt = now.duration_since(std::mem::replace(&mut steam.read, now)).as_secs_f32();
+    let turn = steam.mapper.map(config, &extras, &mut state, dt);
+    (state, turn)
+}
+
 /// The messages of this thread's windows: any window SDL made on it gets
 /// them here, as an app's event loop would give them.
 fn pump() {
@@ -608,6 +877,36 @@ mod tests {
         assert_eq!(raw.state().buttons, VIEW);
         // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
         assert_eq!(raw.down(), 0x0020);
+    }
+
+    #[test]
+    fn a_steam_controllers_left_trackpad_click_is_not_view() {
+        // SDL names the Steam Controller (2026)'s left trackpad click the touchpad button.
+        assert_eq!(buttons_in(&STEAM_BUTTONS, |b| b == TOUCHPAD), 0);
+        assert_eq!(buttons_in(&STEAM_BUTTONS, |b| b == 4), VIEW);
+        // Everything else maps as for any pad.
+        assert_eq!(
+            buttons_in(&STEAM_BUTTONS, |b| b != TOUCHPAD),
+            buttons_from(|b| b != TOUCHPAD)
+        );
+        // Its grips, right trackpad click and touches leak no bits either.
+        assert_eq!(buttons_in(&STEAM_BUTTONS, |b| (16..=25).contains(&b)), 0);
+    }
+
+    #[test]
+    fn down_follows_the_state_with_triggers_past_half_way() {
+        let state = PadState {
+            buttons: A | VIEW,
+            left_trigger: 0.5,
+            right_trigger: 0.49,
+            ..Default::default()
+        };
+        assert_eq!(down_of(&state), 0x1000 | 0x0020 | 1 << 16);
+        let raw = Raw {
+            buttons: A,
+            axes: [0, 0, 0, 0, TRIGGER_DOWN, TRIGGER_DOWN - 1],
+        };
+        assert_eq!(down_of(&raw.state()), raw.down());
     }
 
     #[test]

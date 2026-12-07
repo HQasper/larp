@@ -1,4 +1,4 @@
-# Controls, Mouse & Keyboard, DualSense & Trainer Guide
+# Controls, Mouse & Keyboard, DualSense, Steam Controller & Trainer Guide
 
 ---
 
@@ -68,7 +68,7 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 2. Edit any key or sensitivity value and restart the game.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
+With `LARP_PROMPTS=auto` (the default) the prompts start with key caps when `LARP_CONTROLS=mnk` is set or no controller is connected, and then follow the device you used last: an Xbox pad shows the game's own pictures, a PlayStation pad its symbols, a Steam Controller (2026) its L1 / R1 names, the keyboard and mouse key caps (not with `LARP_CONTROLS=pad`). A change shows in the prompts the game loads after it; those already on screen keep their icons until the game loads them again. To force key caps anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
@@ -82,7 +82,7 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and launch `series-s.cmd` or `series-x.cmd`.
 3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `LARP_PROMPTS=auto` detects a PlayStation controller.
-4. **Full PS5 DualSense Features** activate **automatically** whenever a PlayStation pad is connected — including pads woken from sleep or plugged in **after** `larp` starts (build `1.0.2.1`; Xbox controllers keep stock Xbox rumble and trigger behavior while no PlayStation pad is connected, and `LARP_PROMPTS=auto` is still chosen once at start):
+4. **Full PS5 DualSense Features** activate **automatically** whenever a PlayStation pad is connected — including pads woken from sleep or plugged in **after** `larp` starts (build `1.0.2.1`; Xbox controllers keep stock Xbox rumble and trigger behavior while no PlayStation pad is connected, and with `LARP_PROMPTS=auto` the prompts follow the device used last, see section 1):
    - **Adaptive Triggers** (`LARP_DS_TRIGGERS=1`, default auto): byte-accurate PS5 trigger effects (`Weapon`, `Feedback`, `MultiFeedback`, `Slope`, `Vibration`, `MultiVibration`) on L2 & R2 over USB and Bluetooth. Active triggers are automatically released (`0x05`) and rumble motors stopped when the game exits so triggers do not stay stiff.
    - **R2 Vehicle Throttle Notch** & **PS5 Rumble Curve**: authentic PS5 70% R2 car throttle bump and PS5 dual-motor rumble split.
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `LARP_DS_LIGHTBAR`.
@@ -112,7 +112,8 @@ Without extra files, `larp.exe` reads pads through **XInput**, which only sees X
 4. As with the DualSense, close Steam (Steam Input) and remappers such as DS4Windows / BetterJoy, so the pad isn't seen twice.
 
 Notes:
-- **Button prompts are chosen once at start.** If the pad is connected after the game has picked its prompts, `LARP_PROMPTS=auto` can show keyboard key caps. Force the style you want in `launch.ps1`: `$env:LARP_PROMPTS = 'xbox'`. Also make sure `LARP_CONTROLS` is not `mnk`.
+- **Button prompts follow the device used last** (section 1): a pad connected after the start shows its prompts once a button on it is pressed, in the prompts the game loads after that. To keep one style, set it in `launch.ps1`, for example `$env:LARP_PROMPTS = 'xbox'`. Also make sure `LARP_CONTROLS` is not `mnk`.
+- **Steam Controller (2026):** see section 4.
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
 
@@ -133,7 +134,67 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ---
 
-## 4. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
+## 4. Steam Controller (2026)
+
+The Steam Controller (2026) (USB ids `28DE:1302`–`1305`, the Steam Controller Puck included) reaches the game one of two ways. Both give the game its pad rumble and Steam Controller button names; they differ in what else the controller can do and in what has to run. **Status:** both ways are built and unit-tested, but neither has yet been tried in the game with a controller in hand.
+
+| | Through Steam (Steam Input) | Through `SDL3.dll` (no Steam needed) |
+|---|---|---|
+| What the game reads | Steam's emulated Xbox pad (XInput), laid out the way your Steam Input configuration for the game says | The controller itself, through SDL 3.4's Steam Controller driver |
+| Rear grip buttons L4 / R4 / L5 / R5, trackpads, gyro | Whatever your Steam Input configuration binds them to (for example *Gyro to Joystick Camera* for gyro aiming) | Read by larp: see the `steam_*` settings below |
+| Trackpads, their clicks, Grip Sense, stick touch | Steam Input's own activators | Read by larp with SDL **3.4.10 or newer** |
+| Rumble | Steam turns the game's rumble into the controller's haptics | Sent as the controller's own rumble command |
+| Needs | the game started **from Steam** (a non-Steam game shortcut) | `SDL3.dll` in `Larp\bin\` (or `LARP_SDL_PATH`), and Steam **not** turning the controller into keys and mouse at the same time |
+
+### Through Steam
+
+1. In Steam, add the file you start the game with as a **non-Steam game**, open its controller settings and set **Steam Input** to on.
+2. Start the game from that Steam shortcut. Steam hands the game an emulated Xbox pad and tells larp which real controller is behind it (Valve's documented Raw Input device name and the `SteamVirtualGamepadInfo` file). `Larp\logs\play.log` shows `host pads: Steam Input's virtual pad` with `real="Steam Controller (2026)"` when that worked.
+3. Not tested yet: whether Steam's overlay reaches `larp.exe` when the shortcut starts a launcher that then starts `larp.exe`. If `play.log` has no such line, Steam Input does not reach the game that way; use `SDL3.dll` instead.
+
+larp does **not** use Steam's Steam Input API (action sets, Steam's own glyph images, `TriggerVibration` / `TriggerSimpleHapticEvent`): that API needs `steam_api64.dll` and a Steam app ID for the running game, and GTA VI on PC through larp is not a Steam app. larp does not make one up.
+
+### Through `SDL3.dll`
+
+1. Put `SDL3.dll` from an official [SDL release](https://github.com/libsdl-org/SDL/releases) (`SDL3-<version>-win32-x64.zip`, **3.4.10 or newer** for the trackpads, their clicks, Grip Sense and the sticks' touch; 3.4.0–3.4.8 read the grip buttons and the gyro only) into `Larp\bin\`, as in section 3.
+2. Steam must not read the controller at the same time: **quit Steam**, or set Steam's **Desktop Layout** for the controller to nothing. Otherwise Steam also turns the controller into keys and mouse moves, and the game gets both. `play.log` warns about this (`the Steam client is running and did not start this game`). Started from Steam, SDL is told by Steam which real devices to leave alone and reads Steam's emulated pad instead, so nothing is read twice (SDL's documented behaviour; not tried here).
+3. `play.log` shows `host pads: Steam Controller (2026): its grips, trackpads and gyro are read` when the controller connects, and `controls.ini: Steam Controller (2026) settings` with the settings in use.
+
+The sticks, A / B / X / Y, the D-pad, the triggers, the bumpers, View and Menu act as on an Xbox pad. The rest, set in `controls.ini` (see [`controls.example.ini`](controls.example.ini)):
+
+| Control | Default | Setting |
+|---|---|---|
+| L4 (upper left grip) | L3: sprint | `steam_l4` |
+| R4 (upper right grip) | A: jump | `steam_r4` |
+| L5 (lower left grip) | L3 + R3: focus / special | `steam_l5` |
+| R5 (lower right grip) | B: crouch | `steam_r5` |
+| Left trackpad | press a side to press that D-pad direction | `steam_left_pad` = `dpad` / `click` / `off`, `steam_left_pad_click` |
+| Right trackpad | the thumb's movement turns the camera; a press is R3 | `steam_right_pad` = `camera` / `click` / `off`, `steam_right_pad_click`, `steam_trackpad_sensitivity` |
+| Gyro | turns the camera while a hand is on a grip (**Grip Sense**) | `steam_gyro` = `grip` / `stick` / `aim` / `always` / `off`, `steam_gyro_sensitivity` |
+| Camera up / down from gyro and trackpad | not inverted | `steam_invert_y` |
+
+- A binding names pad controls, several joined with `+`: `a b x y lb rb ls rs lt rt view menu up down left right` (or `l1 r1 l3 r3 l2 r2 back start select dpad_up …`), or `none`.
+- `steam_gyro`: `grip` = while either grip is held (Grip Sense; with an SDL older than 3.4.10, which does not report it, while aiming with the left trigger); `stick` = while the right thumb rests on its stick (same fallback); `aim` = while aiming with the left trigger; `always`; `off`. The gyro's drift is measured while the controller lies still and taken off.
+- The gyro and right trackpad turn the camera through larp's direct camera hook (the one `LARP_MOUSE_CAMERA=direct` uses), only in builds that hook knows (`1.0.2.1`). A turn is dropped, not saved for later, while the game is not asking for the camera (menus, the map), while a weapon or radio wheel is open, and while the `F10` menu is open. `play.log` shows `mouse camera: direct 1:1 camera hook installed` with `steam_controller=true` when it is in.
+- The left trackpad's press is not View, as a DualSense's touchpad press is.
+
+### Button prompts
+
+With `LARP_PROMPTS=auto` (the default) a Steam Controller (2026) shows its own names where they differ from an Xbox pad's: **L1 / R1** for the bumpers, **L2 / R2** for the triggers and **L3 / R3** for the stick clicks. A / B / X / Y, the D-pad, View and Menu keep the game's own pictures, because the controller uses the same letters and symbols. `$env:LARP_PROMPTS = 'steam'` shows these names whatever is connected. The names are drawn by larp as text; no Valve images are used.
+
+### Rumble and haptics
+
+The game's two rumble motors (low and high frequency) go to the controller unchanged: Steam turns them into the controller's haptics on the Steam route, SDL sends them as the controller's own rumble command on the other. Only one route carries them at a time, so nothing vibrates twice. The Xbox One trigger motors have nothing to go to on this controller and are dropped, as on any XInput pad.
+
+### Limits
+
+- Not yet tried in the game with a controller: the button layout, the grips, the trackpads, the gyro, Grip Sense, the rumble and the prompts are covered by unit tests only.
+- Prompts already on screen change to the newly used device's names when the game next loads them (a screen opened again, the next hint).
+- The Steam Controller (2015) and the Steam Deck: SDL reads them as pads; their extra controls are not read by larp. The Steam Deck's prompts use the same L1 / R1 names.
+
+---
+
+## 5. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
 
 Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 

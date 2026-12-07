@@ -64,6 +64,8 @@ static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// The captured mouse moved since [`take_used`] last asked.
+static MOUSE_MOVED: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
@@ -1949,6 +1951,13 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     ]
 }
 
+/// Whether the player used the mouse since the last call: the captured
+/// mouse moved, or a button is down (for the prompts to follow the device
+/// used, `super::devices`).
+pub(super) fn take_used() -> bool {
+    MOUSE_MOVED.swap(false, Ordering::Relaxed) || MOUSE_BUTTONS.load(Ordering::Relaxed) != 0
+}
+
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
@@ -2420,6 +2429,7 @@ pub fn handle_window_message(
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                         if m.lLastX != 0 || m.lLastY != 0 {
                             crate::vehicle::note_mouse_motion();
+                            MOUSE_MOVED.store(true, Ordering::Relaxed);
                         }
                         // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                         if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {

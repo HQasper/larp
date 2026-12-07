@@ -25,6 +25,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod devices;
 mod haptics;
 mod taps;
 mod playstation;
@@ -32,6 +33,8 @@ mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+mod steamcontroller;
+mod steaminput;
 #[cfg(any(windows, test))]
 mod touchpad;
 
@@ -57,6 +60,28 @@ pub fn stop_playstation_rumble() -> bool {
     {
         false
     }
+}
+
+/// Whether a Steam Controller (2026) is there for a pad source to read,
+/// asked once at start for the prompt style: behind Steam Input's virtual
+/// pad in an XInput slot (a game Steam started), or attached (its USB ids,
+/// the Steam Controller Puck's included) with `SDL3.dll` there to read it.
+pub fn steam_controller_present() -> bool {
+    use larp_core::steampad::Family;
+    let found = steaminput::hid_devices();
+    let behind_steam_input = steaminput::virtual_families(&found, &steaminput::virtual_gamepad_info())
+        .contains(&Some(Family::SteamController2026));
+    let attached = steaminput::steam_controller_attached(&found);
+    let sdl = sdl::dll_present();
+    tracing::info!(behind_steam_input, attached, sdl, "input: Steam Controller (2026) at start");
+    behind_steam_input || (attached && sdl)
+}
+
+/// Whether the camera hook should be placed for the Steam Controller
+/// (2026)'s gyro and right trackpad (`crate::mousehook`): `SDL3.dll` is
+/// there to read the controller and `controls.ini` has either turn the camera.
+pub fn steam_controller_turns_wanted() -> bool {
+    sdl::dll_present() && steamcontroller::config().turns_camera()
 }
 
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
@@ -952,6 +977,21 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        crate::mousehook::set_input_held(blocked);
+        if crate::mousehook::turns() {
+            // The mouse's poll (`mouse::mnk_pad`) keeps the wheel's state
+            // fresh for the camera hook only while keys drive the pad; the
+            // Steam Controller's turns need it whichever does.
+            crate::mousehook::refresh_radial_wheel_cache();
+        }
+        if !blocked {
+            devices::follow(
+                pads.map(|pad| pad.is_some()),
+                pads.map(|pad| pad.is_some_and(|pad| pad.pressed())),
+                !keys.is_empty() || mouse::take_used(),
+                mouse::mnk_enabled(),
+            );
+        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1704,8 +1744,11 @@ mod host {
     /// A trigger pressed past this counts as down in the edge lines.
     const TRIGGER_DOWN: u8 = 128;
 
-    /// Asks XInput about every slot that had no pad when last asked.
+    /// Asks XInput about every slot that had no pad when last asked; when a
+    /// pad came, asks Raw Input and Steam which device is behind each slot
+    /// ([`virtual_pads`]).
     fn empty_slots() {
+        let mut came = false;
         for (slot, connected) in CONNECTED.iter().enumerate() {
             if connected.load(Ordering::Relaxed) {
                 continue;
@@ -1716,7 +1759,25 @@ mod host {
             let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
             stats::get_state(asked.elapsed(), false);
             connected.store(found, Ordering::Relaxed);
+            came |= found;
         }
+        if came {
+            virtual_pads();
+        }
+    }
+
+    /// Per slot, the real device behind Steam Input's virtual pad there, for
+    /// the prompts (`super::devices`). Off the poll thread: the device list
+    /// is not free.
+    fn virtual_pads() {
+        let found = super::steaminput::hid_devices();
+        let families = super::steaminput::virtual_families(&found, &super::steaminput::virtual_gamepad_info());
+        for (slot, family) in families.iter().enumerate() {
+            if let Some(family) = family {
+                tracing::info!(slot, real = family.name(), "host pads: Steam Input's virtual pad");
+            }
+        }
+        super::devices::set_virtual(families);
     }
 
     const BUTTONS: [(u16, u32); 14] = [
@@ -1804,6 +1865,8 @@ mod host {
                 stats::get_state(asked.elapsed(), !failed);
                 if !failed {
                     ps_slot(slot, u64::MAX);
+                    let family = super::devices::virtual_family(slot).unwrap_or(larp_core::steampad::Family::Xbox);
+                    super::devices::set_family(slot, Some(family));
                     let down = u32::from(state.Gamepad.wButtons)
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
@@ -1821,9 +1884,11 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
+                super::devices::set_family(slot, Some(larp_core::steampad::Family::PlayStation));
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);
+            super::devices::set_family(slot, None);
             None
         }
 

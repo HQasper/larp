@@ -1,14 +1,18 @@
-//! Keyboard key caps or PlayStation symbols in place of the title's Xbox
-//! button pictures.
+//! Keyboard key caps, PlayStation symbols or the Steam Controller (2026)'s
+//! button names in place of the title's Xbox button pictures.
 //!
 //! The title draws a control's prompt as an icon of one UI movie, picked by
 //! an icon number, and has icons for gamepad controls only. [`key_caps`]
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
-//! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
-//! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding or a device change,
-//! and the title's animated prompts keep their own pictures.
+//! of the buttons as a PlayStation pad's symbols, and its Steam Controller
+//! style names the shoulders, triggers and stick clicks L1, R1, L2, R2, L3
+//! and R3. [`hook`] hands the redrawn movie to the title; with
+//! `LARP_PROMPTS=auto` it hands over the style of the device the player used
+//! last, each time a movie loads the icon movie (a movie already loaded keeps
+//! its pictures). The movie is recognised by its structure, and nothing of it
+//! is kept here. Prompts do not follow rebinding, and the title's animated
+//! prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -34,6 +38,10 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// The Steam Controller (2026)'s names: L1, R1, L2, R2, L3 and R3 for
+    /// the shoulders, triggers and stick clicks; the title's own A, B, X,
+    /// Y, d-pad, sticks, View and Menu, which the controller shares.
+    SteamController,
 }
 
 impl Style {
@@ -50,6 +58,17 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::SteamController => playstation::steam_controller(movie, glyph),
+        }
+    }
+
+    /// A name for the log.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::KeyCaps => "key caps",
+            Self::PlayStation => "PlayStation symbols",
+            Self::SteamController => "Steam Controller names",
         }
     }
 }
@@ -445,6 +464,15 @@ pub(crate) enum Refusal {
 struct Icons<'a> {
     movie: Movie<'a>,
     icons: Vec<(u32, Vec<u16>)>,
+}
+
+/// Whether `movie` is the icon movie, whether or not it can be redrawn.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook keeps the icon movie")
+)]
+pub(crate) fn is_icon_movie(movie: &[u8]) -> bool {
+    !matches!(read_icons(movie), Err(Refusal::NotIconMovie))
 }
 
 /// Reads `movie` as the icon movie.

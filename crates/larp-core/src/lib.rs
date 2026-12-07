@@ -10,6 +10,7 @@ pub mod i18n;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod steampad;
 pub mod switch;
 
 pub use config::Config;

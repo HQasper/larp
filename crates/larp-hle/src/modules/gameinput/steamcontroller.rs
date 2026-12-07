@@ -1,0 +1,651 @@
+//! The Steam Controller (2026)'s controls beyond an Xbox pad's, for a
+//! controller read through SDL3 (`super::sdl`): the four grip buttons (L4,
+//! R4, L5, R5), the two trackpads, the gyro, and, where SDL exposes them
+//! (its capacitive-sense API, SDL 3.6), Grip Sense and the sticks' touch.
+//!
+//! The title knows a gamepad's buttons, triggers and sticks only. The grip
+//! buttons and the trackpad clicks press the pad controls `controls.ini`
+//! binds them to; the right trackpad and the gyro turn the camera directly
+//! (`crate::mousehook::add_turn`), as a mouse does, with no stick, dead zone
+//! or acceleration in between. Everything here is configurable
+//! (`steam_*` in `controls.ini`, read once at start; [`Config::from_ini`]).
+//!
+//! A controller Steam Input emulates as an Xbox pad (a game Steam starts)
+//! has none of this here: Steam maps those controls itself.
+
+use std::collections::HashMap;
+
+use super::{
+    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
+    RIGHT_STICK, UP, VIEW, X, Y,
+};
+
+/// Pad controls a grip button or a trackpad click presses: button bits and
+/// either trigger, fully.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Binding {
+    pub buttons: u32,
+    pub left_trigger: bool,
+    pub right_trigger: bool,
+}
+
+impl Binding {
+    const NONE: Self = Self {
+        buttons: 0,
+        left_trigger: false,
+        right_trigger: false,
+    };
+
+    const fn buttons(buttons: u32) -> Self {
+        Self {
+            buttons,
+            left_trigger: false,
+            right_trigger: false,
+        }
+    }
+
+    /// A binding as `controls.ini` writes it: pad control names joined by
+    /// `+` (`a`, `ls+rs`, `rt`), or `none`. `None` when a name is unknown.
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_ascii_lowercase();
+        if matches!(text.as_str(), "" | "none" | "off" | "0") {
+            return Some(Self::NONE);
+        }
+        let mut binding = Self::NONE;
+        for name in text.split('+').map(str::trim) {
+            match name {
+                "a" => binding.buttons |= A,
+                "b" => binding.buttons |= B,
+                "x" => binding.buttons |= X,
+                "y" => binding.buttons |= Y,
+                "lb" | "l1" => binding.buttons |= LEFT_SHOULDER,
+                "rb" | "r1" => binding.buttons |= RIGHT_SHOULDER,
+                "ls" | "l3" => binding.buttons |= LEFT_STICK,
+                "rs" | "r3" => binding.buttons |= RIGHT_STICK,
+                "view" | "back" | "select" => binding.buttons |= VIEW,
+                "menu" | "start" => binding.buttons |= MENU,
+                "up" | "dpad_up" => binding.buttons |= UP,
+                "down" | "dpad_down" => binding.buttons |= DOWN,
+                "left" | "dpad_left" => binding.buttons |= LEFT,
+                "right" | "dpad_right" => binding.buttons |= RIGHT,
+                "lt" | "l2" => binding.left_trigger = true,
+                "rt" | "r2" => binding.right_trigger = true,
+                _ => return None,
+            }
+        }
+        Some(binding)
+    }
+
+    fn apply(self, state: &mut PadState) {
+        state.buttons |= self.buttons;
+        if self.left_trigger {
+            state.left_trigger = 1.0;
+        }
+        if self.right_trigger {
+            state.right_trigger = 1.0;
+        }
+    }
+}
+
+/// What the left trackpad does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LeftPad {
+    /// A click presses the d-pad direction under the thumb.
+    Dpad,
+    /// A click presses `steam_left_pad_click`; touch does nothing.
+    Click,
+    Off,
+}
+
+/// What the right trackpad does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RightPad {
+    /// Touch turns the camera as a mouse would; a click presses
+    /// `steam_right_pad_click`.
+    Camera,
+    /// A click presses `steam_right_pad_click`; touch does nothing.
+    Click,
+    Off,
+}
+
+/// When the gyro turns the camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Gyro {
+    /// While a hand holds a grip (Grip Sense). Without Grip Sense from SDL,
+    /// as [`Gyro::Aim`].
+    Grip,
+    /// While the right thumb touches the right stick. Without stick touch
+    /// from SDL, as [`Gyro::Aim`].
+    Stick,
+    /// While the left trigger (aim) is past half way.
+    Aim,
+    Always,
+    Off,
+}
+
+/// The `steam_*` settings of `controls.ini`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Config {
+    /// L4, R4, L5, R5.
+    pub grips: [Binding; 4],
+    pub left_pad: LeftPad,
+    pub left_pad_click: Binding,
+    pub right_pad: RightPad,
+    pub right_pad_click: Binding,
+    pub gyro: Gyro,
+    /// Turn per turn of the controller (1: the camera turns as far as the
+    /// controller does).
+    pub gyro_sensitivity: f32,
+    /// Times [`PAD_RADIANS`] per trackpad width.
+    pub trackpad_sensitivity: f32,
+    pub invert_y: bool,
+}
+
+/// How far the camera turns for a thumb moved across the whole right
+/// trackpad at `steam_trackpad_sensitivity = 1`: about 115 degrees.
+pub(super) const PAD_RADIANS: f32 = 2.0;
+
+impl Default for Config {
+    /// GTA VI's Default controller scheme (larp's docs): A jump, B crouch,
+    /// L3 sprint, L3 + R3 focus. The upper grips take sprint and jump and the
+    /// lower ones focus and crouch, so they work with a thumb on the camera.
+    fn default() -> Self {
+        Self {
+            grips: [
+                Binding::buttons(LEFT_STICK),               // L4: sprint
+                Binding::buttons(A),                        // R4: jump
+                Binding::buttons(LEFT_STICK | RIGHT_STICK), // L5: focus
+                Binding::buttons(B),                        // R5: crouch
+            ],
+            left_pad: LeftPad::Dpad,
+            left_pad_click: Binding::NONE,
+            right_pad: RightPad::Camera,
+            right_pad_click: Binding::buttons(RIGHT_STICK),
+            gyro: Gyro::Grip,
+            gyro_sensitivity: 1.0,
+            trackpad_sensitivity: 1.0,
+            invert_y: false,
+        }
+    }
+}
+
+impl Config {
+    /// The settings in `ini` (`controls.ini`'s keys, as `mouse::parse_ini_text`
+    /// reads them), each missing or unreadable one at its default; the
+    /// unreadable ones are named in the returned list.
+    pub(super) fn from_ini(ini: &HashMap<String, String>) -> (Self, Vec<String>) {
+        let mut config = Self::default();
+        let mut refused = Vec::new();
+        let mut take = |key: &str, set: &mut dyn FnMut(&str) -> bool| {
+            if let Some(value) = ini.get(key)
+                && !set(value)
+            {
+                refused.push(format!("{key} = {value}"));
+            }
+        };
+        for (at, key) in ["steam_l4", "steam_r4", "steam_l5", "steam_r5"].into_iter().enumerate() {
+            take(key, &mut |v| Binding::parse(v).map(|b| config.grips[at] = b).is_some());
+        }
+        take("steam_left_pad", &mut |v| {
+            let mode = match v.trim().to_ascii_lowercase().as_str() {
+                "dpad" => LeftPad::Dpad,
+                "click" => LeftPad::Click,
+                "off" | "none" | "0" => LeftPad::Off,
+                _ => return false,
+            };
+            config.left_pad = mode;
+            true
+        });
+        take("steam_left_pad_click", &mut |v| Binding::parse(v).map(|b| config.left_pad_click = b).is_some());
+        take("steam_right_pad", &mut |v| {
+            let mode = match v.trim().to_ascii_lowercase().as_str() {
+                "camera" | "mouse" => RightPad::Camera,
+                "click" => RightPad::Click,
+                "off" | "none" | "0" => RightPad::Off,
+                _ => return false,
+            };
+            config.right_pad = mode;
+            true
+        });
+        take("steam_right_pad_click", &mut |v| Binding::parse(v).map(|b| config.right_pad_click = b).is_some());
+        take("steam_gyro", &mut |v| {
+            let mode = match v.trim().to_ascii_lowercase().as_str() {
+                "grip" | "gripsense" | "grip_sense" => Gyro::Grip,
+                "stick" | "stick_touch" => Gyro::Stick,
+                "aim" => Gyro::Aim,
+                "always" | "on" | "1" => Gyro::Always,
+                "off" | "none" | "0" => Gyro::Off,
+                _ => return false,
+            };
+            config.gyro = mode;
+            true
+        });
+        let number = |v: &str, range: std::ops::RangeInclusive<f32>, at: &mut f32| {
+            v.trim().parse::<f32>().ok().filter(|n| n.is_finite() && range.contains(n)).map(|n| *at = n).is_some()
+        };
+        take("steam_gyro_sensitivity", &mut |v| number(v, 0.05..=10.0, &mut config.gyro_sensitivity));
+        take("steam_trackpad_sensitivity", &mut |v| number(v, 0.05..=10.0, &mut config.trackpad_sensitivity));
+        take("steam_invert_y", &mut |v| match v.trim() {
+            "1" | "true" | "on" => {
+                config.invert_y = true;
+                true
+            }
+            "0" | "false" | "off" => {
+                config.invert_y = false;
+                true
+            }
+            _ => false,
+        });
+        (config, refused)
+    }
+
+    /// Whether anything here turns the camera.
+    pub(super) fn turns_camera(&self) -> bool {
+        self.gyro != Gyro::Off || self.right_pad == RightPad::Camera
+    }
+}
+
+/// The `steam_*` settings of `controls.ini`, read once.
+pub(super) fn config() -> Config {
+    static CONFIG: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        let path = super::mouse::controls_path();
+        let text = std::fs::read(&path).map(|bytes| super::mouse::decode_controls(&bytes)).unwrap_or_default();
+        let (config, refused) = Config::from_ini(&super::mouse::parse_ini_text(&text));
+        for setting in refused {
+            tracing::warn!("controls.ini: a Steam Controller setting is not understood, its default is kept: {setting}");
+        }
+        tracing::info!(?config, "controls.ini: Steam Controller (2026) settings");
+        config
+    })
+}
+
+/// What a Steam Controller (2026) gives besides an Xbox pad's controls, in
+/// one read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Extras {
+    /// L4, R4, L5, R5.
+    pub grips: [bool; 4],
+    pub left_click: bool,
+    pub right_click: bool,
+    /// Where a thumb touches each trackpad, 0 to 1 across, y down.
+    pub left_touch: Option<[f32; 2]>,
+    pub right_touch: Option<[f32; 2]>,
+    /// Angular speed in radians a second, SDL's axes: x pitch (front up
+    /// positive), y yaw (turning left positive), z roll. `None` without one.
+    pub gyro: Option<[f32; 3]>,
+    /// Grip Sense, left and right hand; `None` when SDL does not say.
+    pub grip_sense: Option<[bool; 2]>,
+    /// The sticks' touch, left and right; `None` when SDL does not say.
+    pub stick_touch: Option<[bool; 2]>,
+}
+
+/// A camera turn in radians: heading (left positive, as the title's
+/// heading), pitch (up positive).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Turn {
+    pub heading: f32,
+    pub pitch: f32,
+}
+
+/// The gyro's bias (its reading at rest), learnt while the controller is
+/// held still, as gyro aiming does: without it a still controller turns the
+/// camera slowly on its own.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct GyroBias {
+    bias: [f32; 3],
+    /// A short average of the readings, to tell stillness from motion.
+    recent: Option<[f32; 3]>,
+    /// For how long the readings have stayed near their short average.
+    still_for: f32,
+    learnt: bool,
+}
+
+/// Readings within this of their short average (radians a second, about
+/// 1.7 degrees a second) are the controller at rest.
+const STILL_SPREAD: f32 = 0.03;
+/// And a controller at rest turns slower than this (about 6 degrees a second).
+const STILL_SPEED: f32 = 0.1;
+/// Rest for this long (seconds) before the bias is learnt from it.
+const STILL_TIME: f32 = 0.5;
+/// How fast the short average and the bias follow the readings (seconds).
+const RECENT_TAU: f32 = 0.1;
+const BIAS_TAU: f32 = 1.0;
+/// Speeds below this (after the bias) are scaled down towards nothing, so
+/// that a hand's tremor and the sensor's noise do not shake the view, while
+/// slow aiming still moves it (radians a second, about 0.6 degrees a second).
+const TIGHTEN: f32 = 0.01;
+
+impl GyroBias {
+    /// `raw` with the bias taken off and the smallest speeds tightened, the
+    /// bias learnt from `raw` when the controller is still; `dt` seconds
+    /// since the last reading.
+    pub(super) fn correct(&mut self, raw: [f32; 3], dt: f32) -> [f32; 3] {
+        let dt = dt.clamp(0.0, 0.05);
+        let recent = self.recent.get_or_insert(raw);
+        let k = dt / (RECENT_TAU + dt);
+        for axis in 0..3 {
+            recent[axis] += (raw[axis] - recent[axis]) * k;
+        }
+        let near = (0..3).all(|axis| (raw[axis] - recent[axis]).abs() < STILL_SPREAD);
+        let slow = raw.iter().all(|v| v.abs() < STILL_SPEED);
+        self.still_for = if near && slow { self.still_for + dt } else { 0.0 };
+        if self.still_for >= STILL_TIME {
+            let k = if self.learnt { dt / (BIAS_TAU + dt) } else { 1.0 };
+            for axis in 0..3 {
+                self.bias[axis] += (recent[axis] - self.bias[axis]) * k;
+            }
+            self.learnt = true;
+        }
+        let mut out = [0.0; 3];
+        for axis in 0..3 {
+            let v = raw[axis] - self.bias[axis];
+            out[axis] = if v.abs() < TIGHTEN { v * v.abs() / TIGHTEN } else { v };
+        }
+        out
+    }
+}
+
+/// A Steam Controller's state between reads.
+#[derive(Debug, Default)]
+pub(super) struct Mapper {
+    bias: GyroBias,
+    /// Where the thumb was on the right trackpad at the last read.
+    right_last: Option<[f32; 2]>,
+}
+
+/// A trackpad click under the thumb at `touch` as a d-pad direction: the
+/// side of the pad's middle the thumb is furthest towards; none at the very
+/// middle.
+pub(super) fn dpad_at(touch: Option<[f32; 2]>) -> u32 {
+    let Some([x, y]) = touch else {
+        return 0;
+    };
+    let (dx, dy) = (x - 0.5, y - 0.5);
+    if dx.hypot(dy) < 0.1 {
+        0
+    } else if dx.abs() > dy.abs() {
+        if dx > 0.0 { RIGHT } else { LEFT }
+    } else if dy > 0.0 {
+        DOWN
+    } else {
+        UP
+    }
+}
+
+impl Mapper {
+    /// Presses the controls `config` binds to `extras` on `state` and gives
+    /// the camera turn of this read, `dt` seconds after the last.
+    pub(super) fn map(&mut self, config: &Config, extras: &Extras, state: &mut PadState, dt: f32) -> Turn {
+        for (held, binding) in extras.grips.into_iter().zip(config.grips) {
+            if held {
+                binding.apply(state);
+            }
+        }
+        match config.left_pad {
+            LeftPad::Dpad if extras.left_click => state.buttons |= dpad_at(extras.left_touch),
+            LeftPad::Click if extras.left_click => config.left_pad_click.apply(state),
+            _ => {}
+        }
+        if config.right_pad != RightPad::Off && extras.right_click {
+            config.right_pad_click.apply(state);
+        }
+        let invert = if config.invert_y { -1.0 } else { 1.0 };
+        let mut turn = Turn::default();
+        // The right trackpad: the thumb's motion since the last read, as a mouse.
+        let touch = (config.right_pad == RightPad::Camera).then_some(extras.right_touch).flatten();
+        if let (Some([x, y]), Some([last_x, last_y])) = (touch, self.right_last) {
+            let scale = PAD_RADIANS * config.trackpad_sensitivity;
+            // Thumb right: turn right (heading down); thumb up (y down): look up.
+            turn.heading -= (x - last_x) * scale;
+            turn.pitch -= (y - last_y) * scale * invert;
+        }
+        self.right_last = touch;
+        if let Some(raw) = extras.gyro {
+            let [pitch, yaw, _roll] = self.bias.correct(raw, dt);
+            if gyro_on(config.gyro, extras, state) {
+                let scale = config.gyro_sensitivity * dt.clamp(0.0, 0.05);
+                turn.heading += yaw * scale;
+                turn.pitch += pitch * scale * invert;
+            }
+        }
+        turn
+    }
+}
+
+/// Whether the gyro turns the camera now (`state` with the bindings applied).
+fn gyro_on(mode: Gyro, extras: &Extras, state: &PadState) -> bool {
+    let aiming = state.left_trigger > 0.5;
+    match mode {
+        Gyro::Grip => extras.grip_sense.map_or(aiming, |[left, right]| left || right),
+        Gyro::Stick => extras.stick_touch.map_or(aiming, |[_, right]| right),
+        Gyro::Aim => aiming,
+        Gyro::Always => true,
+        Gyro::Off => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ini(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    #[test]
+    fn bindings_name_pad_controls_alone_or_together() {
+        assert_eq!(Binding::parse("a"), Some(Binding::buttons(A)));
+        assert_eq!(Binding::parse(" LS + RS "), Some(Binding::buttons(LEFT_STICK | RIGHT_STICK)));
+        assert_eq!(Binding::parse("l1+r1"), Some(Binding::buttons(LEFT_SHOULDER | RIGHT_SHOULDER)));
+        assert_eq!(Binding::parse("dpad_up"), Some(Binding::buttons(UP)));
+        assert_eq!(Binding::parse("view"), Some(Binding::buttons(VIEW)));
+        let triggers = Binding::parse("lt+r2").unwrap();
+        assert!(triggers.left_trigger && triggers.right_trigger && triggers.buttons == 0);
+        assert_eq!(Binding::parse("none"), Some(Binding::NONE));
+        assert_eq!(Binding::parse(""), Some(Binding::NONE));
+        assert_eq!(Binding::parse("a+jump"), None);
+        assert_eq!(Binding::parse("sprint"), None);
+    }
+
+    #[test]
+    fn the_defaults_follow_the_games_default_scheme() {
+        let (config, refused) = Config::from_ini(&HashMap::new());
+        assert!(refused.is_empty());
+        assert_eq!(config, Config::default());
+        assert_eq!(config.grips[0].buttons, LEFT_STICK, "L4 sprints (L3)");
+        assert_eq!(config.grips[1].buttons, A, "R4 jumps (A)");
+        assert_eq!(config.grips[2].buttons, LEFT_STICK | RIGHT_STICK, "L5 focuses (L3 + R3)");
+        assert_eq!(config.grips[3].buttons, B, "R5 crouches (B)");
+        assert_eq!(config.gyro, Gyro::Grip);
+        assert!(config.turns_camera());
+    }
+
+    #[test]
+    fn the_ini_sets_each_setting_and_names_what_it_cannot_read() {
+        let (config, refused) = Config::from_ini(&ini(&[
+            ("steam_l4", "x"),
+            ("steam_r4", "rt"),
+            ("steam_l5", "jump"),
+            ("steam_left_pad", "click"),
+            ("steam_left_pad_click", "view"),
+            ("steam_right_pad", "off"),
+            ("steam_gyro", "aim"),
+            ("steam_gyro_sensitivity", "2.5"),
+            ("steam_trackpad_sensitivity", "99"),
+            ("steam_invert_y", "1"),
+        ]));
+        assert_eq!(config.grips[0], Binding::buttons(X));
+        assert!(config.grips[1].right_trigger);
+        assert_eq!(config.grips[2], Config::default().grips[2], "unknown name keeps the default");
+        assert_eq!(config.left_pad, LeftPad::Click);
+        assert_eq!(config.left_pad_click, Binding::buttons(VIEW));
+        assert_eq!(config.right_pad, RightPad::Off);
+        assert_eq!(config.gyro, Gyro::Aim);
+        assert_eq!(config.gyro_sensitivity, 2.5);
+        assert_eq!(config.trackpad_sensitivity, 1.0, "out of range keeps the default");
+        assert!(config.invert_y);
+        assert_eq!(refused, ["steam_l5 = jump", "steam_trackpad_sensitivity = 99"]);
+        let (off, _) = Config::from_ini(&ini(&[("steam_gyro", "off"), ("steam_right_pad", "click")]));
+        assert!(!off.turns_camera());
+    }
+
+    #[test]
+    fn grip_buttons_press_their_bindings_and_nothing_else() {
+        let config = Config::default();
+        let mut mapper = Mapper::default();
+        let mut state = PadState {
+            buttons: X,
+            left_x: 0.3,
+            ..Default::default()
+        };
+        let extras = Extras {
+            grips: [true, false, false, true],
+            ..Default::default()
+        };
+        let turn = mapper.map(&config, &extras, &mut state, 0.001);
+        assert_eq!(state.buttons, X | LEFT_STICK | B);
+        assert_eq!(state.left_x, 0.3, "the sticks are left alone");
+        assert_eq!(turn, Turn::default());
+        // A trigger binding pulls it fully.
+        let mut config = Config::default();
+        config.grips[1] = Binding::parse("lt").unwrap();
+        let mut state = PadState::default();
+        let extras = Extras {
+            grips: [false, true, false, false],
+            ..Default::default()
+        };
+        mapper.map(&config, &extras, &mut state, 0.001);
+        assert_eq!((state.left_trigger, state.buttons), (1.0, 0));
+    }
+
+    #[test]
+    fn the_left_trackpad_clicks_the_dpad_direction_under_the_thumb() {
+        assert_eq!(dpad_at(Some([0.5, 0.05])), UP);
+        assert_eq!(dpad_at(Some([0.5, 0.95])), DOWN);
+        assert_eq!(dpad_at(Some([0.1, 0.45])), LEFT);
+        assert_eq!(dpad_at(Some([0.9, 0.6])), RIGHT);
+        assert_eq!(dpad_at(Some([0.52, 0.5])), 0, "the very middle presses nothing");
+        assert_eq!(dpad_at(None), 0);
+        let mut mapper = Mapper::default();
+        let mut state = PadState::default();
+        let touching = Extras {
+            left_touch: Some([0.5, 0.1]),
+            ..Default::default()
+        };
+        // Touch alone presses nothing; the click does.
+        mapper.map(&Config::default(), &touching, &mut state, 0.001);
+        assert_eq!(state.buttons, 0);
+        mapper.map(&Config::default(), &Extras { left_click: true, ..touching }, &mut state, 0.001);
+        assert_eq!(state.buttons, UP);
+        // The right trackpad's click is R3.
+        let mut state = PadState::default();
+        mapper.map(&Config::default(), &Extras { right_click: true, ..Default::default() }, &mut state, 0.001);
+        assert_eq!(state.buttons, RIGHT_STICK);
+    }
+
+    #[test]
+    fn the_right_trackpad_turns_the_camera_by_the_thumbs_motion() {
+        let config = Config::default();
+        let mut mapper = Mapper::default();
+        let at = |x, y| Extras {
+            right_touch: Some([x, y]),
+            ..Default::default()
+        };
+        // The first touch only sets the start.
+        assert_eq!(mapper.map(&config, &at(0.5, 0.5), &mut PadState::default(), 0.001), Turn::default());
+        // A quarter of the pad right and up: turn right, look up.
+        let turn = mapper.map(&config, &at(0.75, 0.25), &mut PadState::default(), 0.001);
+        assert!((turn.heading + 0.25 * PAD_RADIANS).abs() < 1e-6, "{turn:?}");
+        assert!((turn.pitch - 0.25 * PAD_RADIANS).abs() < 1e-6, "{turn:?}");
+        // Lifted, then touched elsewhere: no jump.
+        mapper.map(&config, &Extras::default(), &mut PadState::default(), 0.001);
+        assert_eq!(mapper.map(&config, &at(0.1, 0.9), &mut PadState::default(), 0.001), Turn::default());
+        // Inverted looks down instead.
+        let inverted = Config { invert_y: true, ..config };
+        let turn = mapper.map(&inverted, &at(0.1, 0.8), &mut PadState::default(), 0.001);
+        assert!(turn.pitch < 0.0 && turn.heading == 0.0, "{turn:?}");
+    }
+
+    #[test]
+    fn grip_sense_turns_the_gyro_on_and_off() {
+        let config = Config::default();
+        // Ten degrees a second of yaw (left) and five of pitch (up), for 10 ms.
+        let gyro = Some([5f32.to_radians(), 10f32.to_radians(), 0.0]);
+        let held = Extras {
+            gyro,
+            grip_sense: Some([false, true]),
+            ..Default::default()
+        };
+        let mut mapper = Mapper::default();
+        let turn = mapper.map(&config, &held, &mut PadState::default(), 0.01);
+        assert!((turn.heading - 0.1f32.to_radians()).abs() < 1e-6, "{turn:?}");
+        assert!((turn.pitch - 0.05f32.to_radians()).abs() < 1e-6, "{turn:?}");
+        // Released: no turn.
+        let released = Extras {
+            grip_sense: Some([false, false]),
+            ..held
+        };
+        assert_eq!(mapper.map(&config, &released, &mut PadState::default(), 0.01), Turn::default());
+        // Without Grip Sense from SDL the gyro turns while aiming (left trigger).
+        let unknown = Extras { grip_sense: None, ..held };
+        assert_eq!(mapper.map(&config, &unknown, &mut PadState::default(), 0.01), Turn::default());
+        let aiming = &mut PadState {
+            left_trigger: 0.8,
+            ..Default::default()
+        };
+        assert!(mapper.map(&config, &unknown, aiming, 0.01).heading > 0.0);
+        // Twice the sensitivity, twice the turn; off, none.
+        let double = Config {
+            gyro_sensitivity: 2.0,
+            ..config
+        };
+        let turn = mapper.map(&double, &held, &mut PadState::default(), 0.01);
+        assert!((turn.heading - 0.2f32.to_radians()).abs() < 1e-6, "{turn:?}");
+        let off = Config { gyro: Gyro::Off, ..config };
+        assert_eq!(mapper.map(&off, &held, &mut PadState::default(), 0.01), Turn::default());
+        // The stick-touch mode follows the right thumb on the right stick.
+        let stick = Config { gyro: Gyro::Stick, ..config };
+        let touching = Extras {
+            stick_touch: Some([false, true]),
+            ..held
+        };
+        assert!(mapper.map(&stick, &touching, &mut PadState::default(), 0.01).heading > 0.0);
+    }
+
+    #[test]
+    fn a_still_controllers_bias_is_learnt_and_taken_off() {
+        let mut bias = GyroBias::default();
+        // At rest the sensor reads 0.02 rad/s of yaw: before the bias is
+        // learnt, that much comes through.
+        let rest = [0.0, 0.02, -0.01];
+        assert!((bias.correct(rest, 0.004)[1] - 0.02).abs() < 1e-6);
+        // Held still for more than half a second: learnt.
+        for _ in 0..200 {
+            bias.correct(rest, 0.004);
+        }
+        let out = bias.correct(rest, 0.004);
+        assert!(out.iter().all(|v| v.abs() < 1e-4), "{out:?}");
+        // A real turn comes through, less the bias.
+        let out = bias.correct([0.0, 1.02, -0.01], 0.004);
+        assert!((out[1] - 1.0).abs() < 1e-4, "{out:?}");
+        // Motion is not learnt as bias.
+        for step in 0..500 {
+            bias.correct([0.0, if step % 2 == 0 { 1.5 } else { -1.5 }, 0.0], 0.004);
+        }
+        let out = bias.correct(rest, 0.004);
+        assert!(out.iter().all(|v| v.abs() < 1e-3), "{out:?}");
+    }
+
+    #[test]
+    fn the_smallest_speeds_are_tightened_not_cut() {
+        let mut bias = GyroBias {
+            learnt: true,
+            ..Default::default()
+        };
+        let half = bias.correct([TIGHTEN / 2.0, 0.0, 0.0], 0.004)[0];
+        assert!(half > 0.0 && half < TIGHTEN / 2.0, "{half}");
+        let full = bias.correct([TIGHTEN * 3.0, 0.0, 0.0], 0.004)[0];
+        assert!((full - TIGHTEN * 3.0).abs() < 1e-6);
+    }
+}
