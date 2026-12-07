@@ -779,7 +779,9 @@ impl Thread<'_> {
     }
 
     /// Sends the speeds the title asked for, and again those held (a request
-    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops. A Steam
+    /// Controller (2026) gets them spread over both grips and at the
+    /// strength `controls.ini` asks for ([`steamcontroller::Config::rumble`]).
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         for (slot, pad) in self.pads.iter_mut().enumerate() {
@@ -790,10 +792,15 @@ impl Thread<'_> {
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+            let Some(speeds) = asked[slot].or(held) else {
                 continue;
             };
-            let stop = speeds == (0, 0);
+            let (low, high) = if pad.steam.is_some() {
+                self.steam_config.rumble(speeds.0, speeds.1)
+            } else {
+                speeds
+            };
+            let stop = (low, high) == (0, 0);
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(

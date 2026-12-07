@@ -1,7 +1,8 @@
 //! The Steam Controller (2026)'s controls beyond an Xbox pad's, for a
 //! controller read through SDL3 (`super::sdl`): the four grip buttons (L4,
 //! R4, L5, R5), the two trackpads, the gyro, and, where SDL exposes them
-//! (its capacitive-sense API, SDL 3.6), Grip Sense and the sticks' touch.
+//! (SDL 3.4.10 and newer), Grip Sense and the sticks' touch; and its rumble
+//! ([`Config::rumble`]).
 //!
 //! The title knows a gamepad's buttons, triggers and sticks only. The grip
 //! buttons and the trackpad clicks press the pad controls `controls.ini`
@@ -139,6 +140,12 @@ pub(super) struct Config {
     /// Times [`PAD_RADIANS`] per trackpad width.
     pub trackpad_sensitivity: f32,
     pub invert_y: bool,
+    /// The rumble's strength, times the title's (0 to 2).
+    pub rumble_strength: f32,
+    /// How much of each grip's rumble goes to the other grip as well: 0 as
+    /// the title sends it (its heavy motor in the left grip, its light one in
+    /// the right), 1 the same in both grips.
+    pub rumble_mix: f32,
 }
 
 /// How far the camera turns for a thumb moved across the whole right
@@ -149,6 +156,12 @@ impl Default for Config {
     /// GTA VI's Default controller scheme (larp's docs): A jump, B crouch,
     /// L3 sprint, L3 + R3 focus. The upper grips take sprint and jump and the
     /// lower ones focus and crouch, so they work with a thumb on the camera.
+    ///
+    /// From the first test with the controller (2026-12-07): the gyro aims
+    /// only while aiming, as Grip Sense says "touched" as soon as a finger is
+    /// on a grip, which kept the gyro on whenever the controller was held;
+    /// and the rumble is spread over both grips and softened, as the title's
+    /// light motor alone (most of its rumble) buzzed in the right grip only.
     fn default() -> Self {
         Self {
             grips: [
@@ -161,10 +174,12 @@ impl Default for Config {
             left_pad_click: Binding::NONE,
             right_pad: RightPad::Camera,
             right_pad_click: Binding::buttons(RIGHT_STICK),
-            gyro: Gyro::Grip,
+            gyro: Gyro::Aim,
             gyro_sensitivity: 1.0,
             trackpad_sensitivity: 1.0,
             invert_y: false,
+            rumble_strength: 0.8,
+            rumble_mix: 0.8,
         }
     }
 }
@@ -225,6 +240,8 @@ impl Config {
         };
         take("steam_gyro_sensitivity", &mut |v| number(v, 0.05..=10.0, &mut config.gyro_sensitivity));
         take("steam_trackpad_sensitivity", &mut |v| number(v, 0.05..=10.0, &mut config.trackpad_sensitivity));
+        take("steam_rumble_strength", &mut |v| number(v, 0.0..=2.0, &mut config.rumble_strength));
+        take("steam_rumble_mix", &mut |v| number(v, 0.0..=1.0, &mut config.rumble_mix));
         take("steam_invert_y", &mut |v| match v.trim() {
             "1" | "true" | "on" => {
                 config.invert_y = true;
@@ -242,6 +259,22 @@ impl Config {
     /// Whether anything here turns the camera.
     pub(super) fn turns_camera(&self) -> bool {
         self.gyro != Gyro::Off || self.right_pad == RightPad::Camera
+    }
+
+    /// The left and right grips' rumble for the title's heavy (`low`) and
+    /// light (`high`) motor speeds: each grip keeps `1 - mix / 2` of its own
+    /// motor and takes `mix / 2` of the other's, then both are scaled by the
+    /// strength. Nothing is made of silence.
+    pub(super) fn rumble(&self, low: u16, high: u16) -> (u16, u16) {
+        let share = self.rumble_mix.clamp(0.0, 1.0) / 2.0;
+        let strength = self.rumble_strength.clamp(0.0, 2.0);
+        let (low, high) = (f32::from(low), f32::from(high));
+        let side = |own: f32, other: f32| {
+            let speed = (own * (1.0 - share) + other * share) * strength;
+            // Rounded, and full past full (a strength above 1).
+            speed.round().clamp(0.0, f32::from(u16::MAX)) as u16
+        };
+        (side(low, high), side(high, low))
     }
 }
 
@@ -457,7 +490,7 @@ mod tests {
         assert_eq!(config.grips[1].buttons, A, "R4 jumps (A)");
         assert_eq!(config.grips[2].buttons, LEFT_STICK | RIGHT_STICK, "L5 focuses (L3 + R3)");
         assert_eq!(config.grips[3].buttons, B, "R5 crouches (B)");
-        assert_eq!(config.gyro, Gyro::Grip);
+        assert_eq!(config.gyro, Gyro::Aim, "the gyro aims while aiming only");
         assert!(config.turns_camera());
     }
 
@@ -474,6 +507,8 @@ mod tests {
             ("steam_gyro_sensitivity", "2.5"),
             ("steam_trackpad_sensitivity", "99"),
             ("steam_invert_y", "1"),
+            ("steam_rumble_strength", "0.5"),
+            ("steam_rumble_mix", "1.5"),
         ]));
         assert_eq!(config.grips[0], Binding::buttons(X));
         assert!(config.grips[1].right_trigger);
@@ -485,7 +520,12 @@ mod tests {
         assert_eq!(config.gyro_sensitivity, 2.5);
         assert_eq!(config.trackpad_sensitivity, 1.0, "out of range keeps the default");
         assert!(config.invert_y);
-        assert_eq!(refused, ["steam_l5 = jump", "steam_trackpad_sensitivity = 99"]);
+        assert_eq!(config.rumble_strength, 0.5);
+        assert_eq!(config.rumble_mix, 0.8, "out of range keeps the default");
+        assert_eq!(
+            refused,
+            ["steam_l5 = jump", "steam_trackpad_sensitivity = 99", "steam_rumble_mix = 1.5"]
+        );
         let (off, _) = Config::from_ini(&ini(&[("steam_gyro", "off"), ("steam_right_pad", "click")]));
         assert!(!off.turns_camera());
     }
@@ -569,7 +609,10 @@ mod tests {
 
     #[test]
     fn grip_sense_turns_the_gyro_on_and_off() {
-        let config = Config::default();
+        let config = Config {
+            gyro: Gyro::Grip,
+            ..Config::default()
+        };
         // Ten degrees a second of yaw (left) and five of pitch (up), for 10 ms.
         let gyro = Some([5f32.to_radians(), 10f32.to_radians(), 0.0]);
         let held = Extras {
@@ -647,5 +690,67 @@ mod tests {
         assert!(half > 0.0 && half < TIGHTEN / 2.0, "{half}");
         let full = bias.correct([TIGHTEN * 3.0, 0.0, 0.0], 0.004)[0];
         assert!((full - TIGHTEN * 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn by_default_the_gyro_aims_only_while_aiming_even_with_both_grips_held() {
+        let config = Config::default();
+        let held = Extras {
+            gyro: Some([0.0, 10f32.to_radians(), 0.0]),
+            grip_sense: Some([true, true]),
+            stick_touch: Some([false, true]),
+            ..Default::default()
+        };
+        let mut mapper = Mapper::default();
+        assert_eq!(mapper.map(&config, &held, &mut PadState::default(), 0.01), Turn::default());
+        let half = &mut PadState {
+            left_trigger: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(mapper.map(&config, &held, half, 0.01), Turn::default(), "half way is not aiming yet");
+        let aiming = &mut PadState {
+            left_trigger: 0.9,
+            ..Default::default()
+        };
+        assert!(mapper.map(&config, &held, aiming, 0.01).heading > 0.0);
+    }
+
+    #[test]
+    fn the_rumble_is_spread_over_both_grips_and_softened() {
+        const FULL: u16 = u16::MAX;
+        let config = Config::default();
+        // The light motor alone (most of the title's rumble): felt in both
+        // grips, more in the right, softer than before.
+        let (left, right) = config.rumble(0, FULL);
+        assert_eq!((left, right), (20_971, 31_457));
+        // Both motors full: both grips at the strength.
+        assert_eq!(config.rumble(FULL, FULL), (52_428, 52_428));
+        // Silence stays silence.
+        assert_eq!(config.rumble(0, 0), (0, 0));
+        // Mix 0, strength 1: as the title sends it.
+        let as_sent = Config {
+            rumble_mix: 0.0,
+            rumble_strength: 1.0,
+            ..config
+        };
+        assert_eq!(as_sent.rumble(1_000, 40_000), (1_000, 40_000));
+        // Mix 1: the same in both grips.
+        let even = Config {
+            rumble_mix: 1.0,
+            rumble_strength: 1.0,
+            ..config
+        };
+        assert_eq!(even.rumble(0, 40_000), (20_000, 20_000));
+        // Strength 2 doubles, and stops at full; strength 0 is off.
+        let double = Config {
+            rumble_strength: 2.0,
+            ..as_sent
+        };
+        assert_eq!(double.rumble(10_000, FULL), (20_000, FULL));
+        let off = Config {
+            rumble_strength: 0.0,
+            ..config
+        };
+        assert_eq!(off.rumble(FULL, FULL), (0, 0));
     }
 }

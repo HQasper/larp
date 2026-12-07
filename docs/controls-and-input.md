@@ -136,14 +136,14 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ## 4. Steam Controller (2026)
 
-The Steam Controller (2026) (USB ids `28DE:1302`–`1305`, the Steam Controller Puck included) reaches the game one of two ways. Both give the game its pad rumble and Steam Controller button names; they differ in what else the controller can do and in what has to run. **Status:** both ways are built and unit-tested, but neither has yet been tried in the game with a controller in hand.
+The Steam Controller (2026) (USB ids `28DE:1302`–`1305`, the Steam Controller Puck included) reaches the game one of two ways. Both give the game its pad rumble and Steam Controller button names; they differ in what else the controller can do and in what has to run. **Status:** the `SDL3.dll` way has been tried in the game once (SDL 3.4.22, a Puck): every button, grip and trackpad worked; the gyro and rumble defaults below were changed after that test and are not yet tried again. The Steam way has not been tried in the game.
 
 | | Through Steam (Steam Input) | Through `SDL3.dll` (no Steam needed) |
 |---|---|---|
 | What the game reads | Steam's emulated Xbox pad (XInput), laid out the way your Steam Input configuration for the game says | The controller itself, through SDL 3.4's Steam Controller driver |
 | Rear grip buttons L4 / R4 / L5 / R5, trackpads, gyro | Whatever your Steam Input configuration binds them to (for example *Gyro to Joystick Camera* for gyro aiming) | Read by larp: see the `steam_*` settings below |
 | Trackpads, their clicks, Grip Sense, stick touch | Steam Input's own activators | Read by larp with SDL **3.4.10 or newer** |
-| Rumble | Steam turns the game's rumble into the controller's haptics | Sent as the controller's own rumble command |
+| Rumble | Steam turns the game's rumble into the controller's haptics | Sent as the controller's own rumble command, spread over both grips and softened (`steam_rumble_*`) |
 | Needs | the game started **from Steam** (a non-Steam game shortcut) | `SDL3.dll` in `Larp\bin\` (or `LARP_SDL_PATH`), and Steam **not** turning the controller into keys and mouse at the same time |
 
 ### Through Steam
@@ -170,11 +170,13 @@ The sticks, A / B / X / Y, the D-pad, the triggers, the bumpers, View and Menu a
 | R5 (lower right grip) | B: crouch | `steam_r5` |
 | Left trackpad | press a side to press that D-pad direction | `steam_left_pad` = `dpad` / `click` / `off`, `steam_left_pad_click` |
 | Right trackpad | the thumb's movement turns the camera; a press is R3 | `steam_right_pad` = `camera` / `click` / `off`, `steam_right_pad_click`, `steam_trackpad_sensitivity` |
-| Gyro | turns the camera while a hand is on a grip (**Grip Sense**) | `steam_gyro` = `grip` / `stick` / `aim` / `always` / `off`, `steam_gyro_sensitivity` |
+| Gyro | turns the camera while aiming (left trigger past half way) | `steam_gyro` = `aim` / `grip` / `stick` / `always` / `off`, `steam_gyro_sensitivity` |
+| Rumble | both grips, the right (light motor) a little more; 80 % strength | `steam_rumble_strength` (0–2, default 0.8), `steam_rumble_mix` (0–1, default 0.8) |
 | Camera up / down from gyro and trackpad | not inverted | `steam_invert_y` |
 
 - A binding names pad controls, several joined with `+`: `a b x y lb rb ls rs lt rt view menu up down left right` (or `l1 r1 l3 r3 l2 r2 back start select dpad_up …`), or `none`.
-- `steam_gyro`: `grip` = while either grip is held (Grip Sense; with an SDL older than 3.4.10, which does not report it, while aiming with the left trigger); `stick` = while the right thumb rests on its stick (same fallback); `aim` = while aiming with the left trigger; `always`; `off`. The gyro's drift is measured while the controller lies still and taken off.
+- `steam_gyro`: `aim` (the default) = while aiming with the left trigger; `grip` = while either grip is touched (Grip Sense; it reports a touch, not how hard you hold, so in practice the gyro is on whenever you hold the controller; with an SDL older than 3.4.10, which does not report it, while aiming); `stick` = while the right thumb rests on its stick (same fallback); `always`; `off`. The gyro's drift is measured while the controller lies still and taken off.
+- `steam_rumble_mix`: how much of each grip's rumble also goes to the other grip. The game has a heavy motor (sent to the left grip) and a light one (the right grip), and most of its rumble is on the light one: at `0` it stays in the right hand, at `1` both hands get the same, at the default `0.8` each grip keeps 60 % of its own and takes 40 % of the other's. `steam_rumble_strength` then scales both (`0` turns the rumble off).
 - The gyro and right trackpad turn the camera through larp's direct camera hook (the one `LARP_MOUSE_CAMERA=direct` uses), only in builds that hook knows (`1.0.2.1`). A turn is dropped, not saved for later, while the game is not asking for the camera (menus, the map), while a weapon or radio wheel is open, and while the `F10` menu is open. `play.log` shows `mouse camera: direct 1:1 camera hook installed` with `steam_controller=true` when it is in.
 - The left trackpad's press is not View, as a DualSense's touchpad press is.
 
@@ -184,11 +186,11 @@ With `LARP_PROMPTS=auto` (the default) a Steam Controller (2026) shows its own n
 
 ### Rumble and haptics
 
-The game's two rumble motors (low and high frequency) go to the controller unchanged: Steam turns them into the controller's haptics on the Steam route, SDL sends them as the controller's own rumble command on the other. Only one route carries them at a time, so nothing vibrates twice. The Xbox One trigger motors have nothing to go to on this controller and are dropped, as on any XInput pad.
+The game's two rumble motors (low and high frequency) go to the controller: Steam turns them into the controller's haptics on the Steam route (its own settings apply there), and SDL sends them as the controller's own rumble command on the other, spread over both grips and at the strength set by `steam_rumble_mix` and `steam_rumble_strength`. Only one route carries them at a time, so nothing vibrates twice. The Xbox One trigger motors have nothing to go to on this controller and are dropped, as on any XInput pad.
 
 ### Limits
 
-- Not yet tried in the game with a controller: the button layout, the grips, the trackpads, the gyro, Grip Sense, the rumble and the prompts are covered by unit tests only.
+- Tried in the game once, through `SDL3.dll`: the buttons, grips and trackpads. The new gyro and rumble defaults and the Steam route are covered by unit tests only.
 - Prompts already on screen change to the newly used device's names when the game next loads them (a screen opened again, the next hint).
 - The Steam Controller (2015) and the Steam Deck: SDL reads them as pads; their extra controls are not read by larp. The Steam Deck's prompts use the same L1 / R1 names.
 
