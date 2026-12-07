@@ -138,7 +138,7 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 The Steam Controller (2026) (USB ids `28DE:1302`–`1305`, the Steam Controller Puck included) reaches the game in one of two ways: larp reads the controller itself through `SDL3.dll`, or the game gets Steam Input's emulated Xbox pad. Both give the game its rumble and Steam Controller button names; only the first gives larp the rear buttons, trackpads and gyro.
 
-**Status:** larp reading the controller itself has been tried in the game (SDL 3.4.22, a Puck, Steam quit): every button, grip and trackpad worked; the gyro, rumble and trackpad-aiming defaults below were changed after those tests and are not tried again yet. Steam's emulated pad (started from Steam): the buttons and trackpads worked; the rear buttons and the gyro did nothing with the shortcut's default Steam layout, and turning Steam Input off for the game changed nothing (Steam still ran the controller through Steam Input). larp reading the controller in a game Steam started (below) has not been tried yet.
+**Status:** larp reading the controller itself has been tried in the game (SDL 3.4.22, a Puck, Steam quit): every button, grip and trackpad worked; the gyro and rumble defaults below were changed after that test. Steam's emulated pad (started from Steam): the buttons and trackpads worked; the rear buttons and the gyro did nothing with the shortcut's default Steam layout, and turning Steam Input off for the game changed nothing (Steam still ran the controller through Steam Input). larp reading the controller in a game Steam started (below): the rear buttons, the gyro (while aiming) and the trackpads worked; the right trackpad turned too fast, no slower while aiming than not, and a resting thumb shook the camera, so its speed, aiming speed and dead zone below were changed after that test and are not tried again yet. The rumble defaults are not confirmed in a test yet.
 
 | | larp reads the controller (`SDL3.dll`) | Steam's emulated pad (`steam_reader = steam`) |
 |---|---|---|
@@ -173,7 +173,7 @@ The sticks, A / B / X / Y, the D-pad, the triggers, the bumpers, View and Menu a
 | L5 (lower left grip) | L3 + R3: focus / special | `steam_l5` |
 | R5 (lower right grip) | B: crouch | `steam_r5` |
 | Left trackpad | press a side to press that D-pad direction | `steam_left_pad` = `dpad` / `click` / `off`, `steam_left_pad_click` |
-| Right trackpad | the thumb's movement turns the camera, 1.5 times as far while aiming; a press is R3 | `steam_right_pad` = `camera` / `click` / `off`, `steam_right_pad_click`, `steam_trackpad_sensitivity`, `steam_trackpad_aim_sensitivity` (0.1–5, default 1.5) |
+| Right trackpad | the thumb's movement turns the camera once it has moved past a small dead zone, 0.7 times as far while aiming (on top of the game's narrower view); a press is R3 | `steam_right_pad` = `camera` / `click` / `off`, `steam_right_pad_click`, `steam_trackpad_sensitivity` (0.05–10, default 0.6), `steam_trackpad_aim_sensitivity` (0.1–5, default 0.7), `steam_trackpad_deadzone` (0–0.1 of the pad's width, default 0.01) |
 | Gyro | turns the camera while aiming (left trigger past half way, on foot) | `steam_gyro` = `aim` / `grip` / `stick` / `always` / `off`, `steam_gyro_sensitivity` |
 | Rumble | both grips, the right (light motor) a little more; 80 % strength | `steam_rumble_strength` (0–2, default 0.8), `steam_rumble_mix` (0–1, default 0.8) |
 | Camera up / down from gyro and trackpad | not inverted | `steam_invert_y` |
@@ -196,7 +196,7 @@ The game's two rumble motors (low and high frequency) go to the controller: Stea
 
 ### Limits
 
-- Tried in the game: larp reading the controller with Steam quit (buttons, grips, trackpads), and Steam's emulated pad (buttons, trackpads). The new gyro, rumble and trackpad-aiming defaults, and larp reading the controller in a game Steam started, are covered by unit tests only.
+- Tried in the game: larp reading the controller with Steam quit (buttons, grips, trackpads), Steam's emulated pad (buttons, trackpads), and larp reading the controller in a game Steam started (buttons, rear buttons, gyro while aiming, trackpads). The rumble defaults and the trackpad's new speed, aiming speed and dead zone are covered by unit tests only.
 - Prompts already on screen change to the newly used device's names when the game next loads them (a screen opened again, the next hint).
 - The Steam Controller (2015) and the Steam Deck: SDL reads them as pads; their extra controls are not read by larp. The Steam Deck's prompts use the same L1 / R1 names.
 

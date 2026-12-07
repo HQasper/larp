@@ -152,10 +152,14 @@ pub(super) struct Config {
     pub gyro_sensitivity: f32,
     /// Times [`PAD_RADIANS`] per trackpad width.
     pub trackpad_sensitivity: f32,
-    /// The right trackpad's turn while aiming, times its usual turn: the
-    /// title narrows the view when aiming and turns the camera less for the
-    /// same motion, which made aiming with the trackpad feel slow.
+    /// The right trackpad's turn while aiming (on foot), times its usual
+    /// turn. The title already turns the camera less while aiming, as its
+    /// view narrows; below 1 makes aiming finer still.
     pub trackpad_aim_sensitivity: f32,
+    /// How far, as a share of the trackpad's width, the thumb may wobble on
+    /// the right trackpad before the camera follows: a resting thumb is never
+    /// quite still, and the pad reads every wobble.
+    pub trackpad_deadzone: f32,
     pub invert_y: bool,
     /// The rumble's strength, times the title's (0 to 2).
     pub rumble_strength: f32,
@@ -181,7 +185,11 @@ impl Default for Config {
     /// and the rumble is spread over both grips and softened, as the title's
     /// light motor alone (most of its rumble) buzzed in the right grip only.
     /// From the second test: the right trackpad turns 1.5 times as far while
-    /// aiming.
+    /// aiming. From the fourth (larp reading the controller in a game Steam
+    /// started): the trackpad felt fast, no slower while aiming than not (the
+    /// 1.5 undid the title's narrower view), and a resting thumb shook the
+    /// camera; so it turns 0.6 times as far, 0.7 times that while aiming, and
+    /// only once the thumb has moved 1 % of the pad's width.
     fn default() -> Self {
         Self {
             grips: [
@@ -196,8 +204,9 @@ impl Default for Config {
             right_pad_click: Binding::buttons(RIGHT_STICK),
             gyro: Gyro::Aim,
             gyro_sensitivity: 1.0,
-            trackpad_sensitivity: 1.0,
-            trackpad_aim_sensitivity: 1.5,
+            trackpad_sensitivity: 0.6,
+            trackpad_aim_sensitivity: 0.7,
+            trackpad_deadzone: 0.01,
             invert_y: false,
             rumble_strength: 0.8,
             rumble_mix: 0.8,
@@ -265,6 +274,7 @@ impl Config {
         take("steam_trackpad_aim_sensitivity", &mut |v| {
             number(v, 0.1..=5.0, &mut config.trackpad_aim_sensitivity)
         });
+        take("steam_trackpad_deadzone", &mut |v| number(v, 0.0..=0.1, &mut config.trackpad_deadzone));
         take("steam_rumble_strength", &mut |v| number(v, 0.0..=2.0, &mut config.rumble_strength));
         take("steam_rumble_mix", &mut |v| number(v, 0.0..=1.0, &mut config.rumble_mix));
         take("steam_reader", &mut |v| {
@@ -419,8 +429,23 @@ impl GyroBias {
 #[derive(Debug, Default)]
 pub(super) struct Mapper {
     bias: GyroBias,
-    /// Where the thumb was on the right trackpad at the last read.
-    right_last: Option<[f32; 2]>,
+    /// While a thumb is on the right trackpad: the point the camera has
+    /// followed it to, never further than the dead zone from the thumb.
+    right_anchor: Option<[f32; 2]>,
+}
+
+/// `anchor` dragged towards `thumb` until it is no further than `radius`
+/// from it, as a loose joint: a thumb wobbling within `radius` of where it
+/// rests moves nothing, and a thumb that moves on moves it all the way after
+/// the first `radius`.
+fn follow(anchor: [f32; 2], thumb: [f32; 2], radius: f32) -> [f32; 2] {
+    let (dx, dy) = (thumb[0] - anchor[0], thumb[1] - anchor[1]);
+    let distance = dx.hypot(dy);
+    if distance <= radius {
+        return anchor;
+    }
+    let slack = radius / distance;
+    [thumb[0] - dx * slack, thumb[1] - dy * slack]
 }
 
 /// A trackpad click under the thumb at `touch` as a d-pad direction: the
@@ -461,16 +486,22 @@ impl Mapper {
         }
         let invert = if config.invert_y { -1.0 } else { 1.0 };
         let mut turn = Turn::default();
-        // The right trackpad: the thumb's motion since the last read, as a mouse.
+        // The right trackpad: the thumb's motion since the last read, as a
+        // mouse, less its wobble within the dead zone.
         let touch = (config.right_pad == RightPad::Camera).then_some(extras.right_touch).flatten();
-        if let (Some([x, y]), Some([last_x, last_y])) = (touch, self.right_last) {
-            let aim = if aiming(extras, state) { config.trackpad_aim_sensitivity } else { 1.0 };
-            let scale = PAD_RADIANS * config.trackpad_sensitivity * aim;
-            // Thumb right: turn right (heading down); thumb up (y down): look up.
-            turn.heading -= (x - last_x) * scale;
-            turn.pitch -= (y - last_y) * scale * invert;
-        }
-        self.right_last = touch;
+        self.right_anchor = match (touch, self.right_anchor) {
+            (Some(thumb), Some(anchor)) => {
+                let [x, y] = follow(anchor, thumb, config.trackpad_deadzone);
+                let aim = if aiming(extras, state) { config.trackpad_aim_sensitivity } else { 1.0 };
+                let scale = PAD_RADIANS * config.trackpad_sensitivity * aim;
+                // Thumb right: turn right (heading down); thumb up (y down): look up.
+                turn.heading -= (x - anchor[0]) * scale;
+                turn.pitch -= (y - anchor[1]) * scale * invert;
+                Some([x, y])
+            }
+            // The first touch only sets the start; a lift forgets it.
+            _ => touch,
+        };
         if let Some(raw) = extras.gyro {
             let [pitch, yaw, _roll] = self.bias.correct(raw, dt);
             if gyro_on(config.gyro, extras, state) {
@@ -551,6 +582,7 @@ mod tests {
             ("steam_gyro_sensitivity", "2.5"),
             ("steam_trackpad_sensitivity", "99"),
             ("steam_trackpad_aim_sensitivity", "2"),
+            ("steam_trackpad_deadzone", "0.03"),
             ("steam_invert_y", "1"),
             ("steam_rumble_strength", "0.5"),
             ("steam_rumble_mix", "1.5"),
@@ -564,8 +596,9 @@ mod tests {
         assert_eq!(config.right_pad, RightPad::Off);
         assert_eq!(config.gyro, Gyro::Aim);
         assert_eq!(config.gyro_sensitivity, 2.5);
-        assert_eq!(config.trackpad_sensitivity, 1.0, "out of range keeps the default");
+        assert_eq!(config.trackpad_sensitivity, 0.6, "out of range keeps the default");
         assert_eq!(config.trackpad_aim_sensitivity, 2.0);
+        assert_eq!(config.trackpad_deadzone, 0.03);
         assert!(config.invert_y);
         assert_eq!(config.rumble_strength, 0.5);
         assert_eq!(config.rumble_mix, 0.8, "out of range keeps the default");
@@ -634,7 +667,11 @@ mod tests {
 
     #[test]
     fn the_right_trackpad_turns_the_camera_by_the_thumbs_motion() {
-        let config = Config::default();
+        let config = Config {
+            trackpad_sensitivity: 1.0,
+            trackpad_deadzone: 0.0,
+            ..Config::default()
+        };
         let mut mapper = Mapper::default();
         let at = |x, y| Extras {
             right_touch: Some([x, y]),
@@ -803,7 +840,7 @@ mod tests {
     }
 
     #[test]
-    fn the_right_trackpad_turns_further_while_aiming_on_foot_only() {
+    fn the_right_trackpad_turns_less_while_aiming_on_foot_only() {
         let config = Config::default();
         let touch = |x: f32| Extras {
             right_touch: Some([x, 0.5]),
@@ -814,14 +851,16 @@ mod tests {
             mapper.map(&config, &extras_at(0.5), state, 0.01);
             mapper.map(&config, &extras_at(0.6), state, 0.01).heading
         };
+        // A tenth of the pad, less the dead zone, at 0.6 of PAD_RADIANS.
         let free = swipe(&touch, &mut PadState::default());
-        assert!((free + 0.1 * PAD_RADIANS).abs() < 1e-5, "{free}");
+        assert!((free + 0.09 * 0.6 * PAD_RADIANS).abs() < 1e-5, "{free}");
         let aiming = || PadState {
             left_trigger: 0.9,
             ..Default::default()
         };
         let aimed = swipe(&touch, &mut aiming());
-        assert!((aimed - free * 1.5).abs() < 1e-5, "{aimed} vs {free}");
+        assert!((aimed - free * 0.7).abs() < 1e-5, "{aimed} vs {free}");
+        assert!(aimed.abs() < free.abs(), "{aimed} vs {free}");
         // In a vehicle the left trigger brakes: no aiming speed.
         let driving = |x: f32| Extras {
             in_vehicle: true,
@@ -829,6 +868,50 @@ mod tests {
         };
         let braking = swipe(&driving, &mut aiming());
         assert!((braking - free).abs() < 1e-6, "{braking} vs {free}");
+    }
+
+    #[test]
+    fn a_resting_thumb_on_the_right_trackpad_does_not_move_the_camera() {
+        let config = Config {
+            trackpad_sensitivity: 1.0,
+            ..Config::default()
+        };
+        assert_eq!(config.trackpad_deadzone, 0.01);
+        let mut mapper = Mapper::default();
+        let mut at = |x: f32, y: f32| {
+            let extras = Extras {
+                right_touch: Some([x, y]),
+                ..Default::default()
+            };
+            mapper.map(&config, &extras, &mut PadState::default(), 0.001)
+        };
+        at(0.5, 0.5);
+        // A thumb resting on the pad: wobble of up to just under 1 % of its
+        // width in any direction, read after read.
+        for [dx, dy] in [[0.004, -0.003], [-0.007, 0.007], [0.0095, 0.0], [0.0, -0.0099], [-0.002, 0.006]] {
+            assert_eq!(at(0.5 + dx, 0.5 + dy), Turn::default(), "wobble {dx} {dy}");
+        }
+        // Moved on a tenth of the pad: the camera follows all but the first 1 %.
+        let turn = at(0.6, 0.5);
+        assert!((turn.heading + 0.09 * PAD_RADIANS).abs() < 1e-5, "{turn:?}");
+        assert!(turn.pitch.abs() < 1e-6, "{turn:?}");
+        // Then all of it, while the thumb keeps going.
+        let turn = at(0.7, 0.5);
+        assert!((turn.heading + 0.1 * PAD_RADIANS).abs() < 1e-5, "{turn:?}");
+        // Turning back within the dead zone: still.
+        assert_eq!(at(0.695, 0.5), Turn::default());
+        // No dead zone: every wobble turns the camera.
+        let mut mapper = Mapper::default();
+        let exact = Config { trackpad_deadzone: 0.0, ..config };
+        let mut at = |x: f32| {
+            let extras = Extras {
+                right_touch: Some([x, 0.5]),
+                ..Default::default()
+            };
+            mapper.map(&exact, &extras, &mut PadState::default(), 0.001)
+        };
+        at(0.5);
+        assert!((at(0.504).heading + 0.004 * PAD_RADIANS).abs() < 1e-6);
     }
 
     #[test]
