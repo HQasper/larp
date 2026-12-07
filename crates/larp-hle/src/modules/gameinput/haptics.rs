@@ -16,9 +16,12 @@
 //! that group's two channels into a ring; a thread of ours plays the ring on
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
-//! shared mode. Channels 1 and 2 (the pad's speaker) stay silent. When the
-//! group has nothing to play the title skips it, and the endpoint plays
-//! silence.
+//! shared mode. Channels 1 and 2 (the pad's speaker) carry the same submix —
+//! on the PS5 build that is what comes out of the pad's speaker (phone rings,
+//! police radio, ...) — at unity gain by default, since the group peaks near
+//! -5 dBFS. `LARP_DS_SPEAKER_GAIN_DB` trims it; `LARP_DS_SPEAKER=0` zeroes
+//! channels 1 and 2 (actuators only). When the group has nothing to play the
+//! title skips it, and the endpoint plays silence.
 //!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
@@ -26,8 +29,11 @@
 //! Xbox build applies neither. The default is +8 dB: in play the group peaks
 //! around -5 dBFS, so +14 clips the loudest events, and +8 felt right on a
 //! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1`
-//! logs the group's state once and the levels and frame counts every few
-//! seconds.
+//! logs the group's state once, the levels and frame counts every few
+//! seconds, and — to enumerate which in-game events drive the submix (the
+//! pad speaker's audio on PS5) — the start, level and end of each event:
+//! 500-ms windows whose peak is at or above `LARP_HAPTICS_LEVEL_DB`
+//! (default -60 dBFS) are one event; two quiet windows end it.
 //!
 //! A Steam Controller (2026) gets the same sounds as rumble (its grips take
 //! only a speed each through SDL): while one is read and
@@ -143,6 +149,11 @@ pub(super) fn take_peaks() -> ([f32; 2], u32) {
     (PEAKS.take(), PEAKS.frames.load(Ordering::Relaxed))
 }
 
+/// Whether channels 1 and 2 (the pad's speaker) play the submix too.
+static SPEAKER: AtomicBool = AtomicBool::new(true);
+/// Speaker gain, as f32 bits (linear; 0x3f80_0000 is 1.0).
+static SPK_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HapticsSetting {
     Off,
@@ -248,13 +259,19 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
 }
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
-/// `channels` channels, on channels 3 and 4; every other channel is zero.
-fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
+/// `channels` channels: the actuators on channels 3 and 4 at `gain`, the pad's
+/// speaker on channels 1 and 2 at `speaker` (0 keeps the speaker silent);
+/// every other channel is zero.
+fn interleave(frames: &[[f32; 2]], gain: f32, speaker: f32, channels: usize, out: &mut [f32]) {
     out.fill(0.0);
     if channels < 4 {
         return;
     }
     for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
+        if speaker > 0.0 {
+            o[0] = (frame[0] * speaker).clamp(-1.0, 1.0);
+            o[1] = (frame[1] * speaker).clamp(-1.0, 1.0);
+        }
         o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
         o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
     }
@@ -266,6 +283,18 @@ fn gain_from_env() -> f32 {
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|db| db.is_finite())
         .unwrap_or(DEFAULT_GAIN_DB);
+    10f32.powf(db / 20.0)
+}
+
+/// Linear gain for the pad's speaker channels. Default unity: the submix
+/// already peaks near -5 dBFS, so the actuator default (+8 dB) would clip the
+/// loudest events on the speaker.
+fn speaker_gain_from_env() -> f32 {
+    let db = std::env::var("LARP_DS_SPEAKER_GAIN_DB")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|db| db.is_finite())
+        .unwrap_or(0.0);
     10f32.powf(db / 20.0)
 }
 
@@ -372,8 +401,9 @@ fn start_player() {
             "{:.1}",
             20.0 * f32::from_bits(GAIN.load(Ordering::Relaxed)).log10()
         ),
+        speaker = SPEAKER.load(Ordering::Relaxed),
         log = LOG.load(Ordering::Relaxed),
-        "haptics: the PadHaptics submix goes to the DualSense's actuators (LARP_DS_HAPTICS, LARP_HAPTICS_GAIN_DB, LARP_HAPTICS_LOG)"
+        "haptics: the PadHaptics submix goes to the DualSense's actuators and speaker (LARP_DS_HAPTICS, LARP_DS_SPEAKER, LARP_HAPTICS_GAIN_DB, LARP_DS_SPEAKER_GAIN_DB, LARP_HAPTICS_LOG)"
     );
 }
 
@@ -571,6 +601,9 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         );
     }
     GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
+    let speaker = parse_haptics_setting(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
+    SPEAKER.store(speaker != HapticsSetting::Off, Ordering::Relaxed);
+    SPK_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];
@@ -607,7 +640,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{BACKLOG, GAIN, LOG, RATE, SPEAKER, SPK_GAIN, STOPPING, interleave, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -800,13 +833,26 @@ mod player {
                 rate,
                 bits,
                 buffer = size,
-                "haptics: playing on the controller's channels 3 and 4"
+                speaker = SPEAKER.load(Ordering::Relaxed),
+                "haptics: playing on the controller's channels 3 and 4 (speaker: 1 and 2)"
             );
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
+            // Event edges for LARP_HAPTICS_LOG: the submix split into events,
+            // so the log says which in-game moments drive the pad speaker.
+            let level_db = std::env::var("LARP_HAPTICS_LEVEL_DB")
+                .ok()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .unwrap_or(-60.0);
+            let level_thresh = 10f32.powf(level_db / 20.0);
+            let mut edge_logged = Instant::now();
+            let mut win_peak = 0f32;
+            let mut event = false;
+            let mut event_since = Instant::now();
+            let mut quiet = 0u32;
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
                 if STOPPING.load(Ordering::Acquire) {
@@ -832,13 +878,52 @@ mod player {
                     }
                     (got, stats)
                 };
+                if LOG.load(Ordering::Relaxed) {
+                    if got > 0 {
+                        let mut peak = 0f32;
+                        for &[l, r] in &frames[..got] {
+                            peak = peak.max(l.abs()).max(r.abs());
+                        }
+                        win_peak = win_peak.max(peak);
+                    }
+                    if edge_logged.elapsed() >= Duration::from_millis(500) {
+                        let secs = edge_logged.elapsed().as_secs_f32();
+                        let peak = std::mem::replace(&mut win_peak, 0f32);
+                        edge_logged = Instant::now();
+                        if peak >= level_thresh {
+                            let peak_db = 20.0 * peak.log10();
+                            if !event {
+                                event = true;
+                                event_since = Instant::now();
+                                tracing::info!(peak_db, "haptics: event started");
+                            }
+                            quiet = 0;
+                            tracing::info!(peak_db, window_s = secs, "haptics: event level");
+                        } else if event {
+                            quiet += 1;
+                            if quiet >= 2 {
+                                tracing::info!(
+                                    duration_s = event_since.elapsed().as_secs_f32(),
+                                    "haptics: event ended"
+                                );
+                                event = false;
+                                quiet = 0;
+                            }
+                        }
+                    }
+                }
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    let speaker = if SPEAKER.load(Ordering::Relaxed) {
+                        f32::from_bits(SPK_GAIN.load(Ordering::Relaxed))
+                    } else {
+                        0.0
+                    };
                     let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    interleave(&frames[..got], gain, speaker, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -929,12 +1014,23 @@ mod tests {
     #[test]
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
-        interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 4, &mut out);
+        interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 0.0, 4, &mut out);
         assert_eq!(out, [0.0, 0.0, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0]);
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
-        interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
+        interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 0.0, 2, &mut out);
         assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn speaker_takes_channels_1_and_2() {
+        let mut out = [9.0f32; 8];
+        interleave(&[[0.1, -0.2], [0.5, 0.9]], 1.0, 2.0, 4, &mut out);
+        assert_eq!(out, [0.2, -0.4, 0.1, -0.2, 1.0, 1.0, 0.5, 0.9]);
+        // A zero speaker gain keeps the speaker silent.
+        let mut out = [9.0f32; 8];
+        interleave(&[[0.1, -0.2]], 1.0, 0.0, 4, &mut out);
+        assert_eq!(out, [0.0, 0.0, 0.1, -0.2, 0.0, 0.0, 0.0, 0.0]);
     }
 
     #[cfg(windows)]
