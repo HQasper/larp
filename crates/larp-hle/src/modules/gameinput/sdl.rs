@@ -202,6 +202,9 @@ struct Newer {
         unsafe extern "C" fn(Gamepad, c_int) -> bool,
         unsafe extern "C" fn(Gamepad, c_int) -> bool,
     )>,
+    /// `SDL_GetGamepadSteamHandle` (SDL 3.2): not 0 for a pad Steam Input
+    /// emulates (SDL reads its handle from Steam's `SteamVirtualGamepadInfo`).
+    steam_handle: Option<unsafe extern "C" fn(Gamepad) -> u64>,
 }
 
 impl Api {
@@ -235,6 +238,10 @@ impl Api {
                         std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad, c_int) -> bool>(get),
                     )
                 }
+            }),
+            steam_handle: find(c"SDL_GetGamepadSteamHandle").map(|f| {
+                // SAFETY: SDL's export of this name, of this signature.
+                unsafe { std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad) -> u64>(f) }
             }),
         };
         Ok((api, newer, path))
@@ -467,7 +474,11 @@ impl Steam {
             ?touches,
             "host pads: Steam Controller (2026): its grips, trackpads and gyro are read (controls.ini steam_*)"
         );
-        if !steaminput::started_by_steam() && steaminput::steam_running() {
+        if steaminput::started_by_steam() {
+            tracing::info!(
+                "host pads: started by Steam with Steam Input off for this game: larp reads the controller itself"
+            );
+        } else if steaminput::steam_running() {
             tracing::warn!(
                 "host pads: the Steam client is running and did not start this game: while its Desktop Layout \
                  is on, Steam also turns this controller's input into keys and mouse moves, which the game then \
@@ -528,6 +539,7 @@ impl Steam {
             gyro: gyro.flatten(),
             grip_sense,
             stick_touch,
+            in_vehicle: crate::vehicle::seat() != crate::vehicle::Seat::None,
         }
     }
 }
@@ -722,8 +734,23 @@ impl Thread<'_> {
                 family = family.name(),
                 "host pads: connected: {name}"
             );
-            let steam = (family == Family::SteamController2026)
-                .then(|| Steam::open(&self.api, &self.newer, self.version, gamepad, slot));
+            // SAFETY: an open gamepad.
+            let through_steam = self.newer.steam_handle.is_some_and(|handle| unsafe { handle(gamepad) } != 0);
+            let steam = match (family, through_steam) {
+                (Family::SteamController2026, false) => {
+                    Some(Steam::open(&self.api, &self.newer, self.version, gamepad, slot))
+                }
+                (Family::SteamController2026, true) => {
+                    tracing::info!(
+                        slot,
+                        "host pads: Steam Controller (2026) through Steam Input: an emulated Xbox pad, without its rear \
+                         buttons, trackpads or gyro, which do what the Steam Input layout makes of them (larp's \
+                         steam_* settings do not apply); turn Steam Input off for this game to have larp read them"
+                    );
+                    None
+                }
+                _ => None,
+            };
             let mut pad = Pad {
                 id,
                 gamepad,

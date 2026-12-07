@@ -91,18 +91,90 @@ pub(super) fn virtual_gamepad_info() -> Vec<GamepadInfo> {
         .unwrap_or_default()
 }
 
-/// Whether this process was started by Steam (Steam then names its virtual
-/// pads in `SteamVirtualGamepadInfo`, and tells SDL to leave the real
-/// devices behind them alone).
+/// The environment variables Steam sets for a game it starts, Steam Input
+/// on or off (their names only are read).
+const STEAM_LAUNCH_VARS: [&str; 5] =
+    ["SteamVirtualGamepadInfo", "SteamGameId", "SteamOverlayGameId", "SteamClientLaunch", "SteamAppId"];
+
+/// Whether Steam started this process: a variable Steam sets for a game it
+/// starts is there, or the Steam client is among this process's parents
+/// (through a launcher such as `launch.ps1`). Asked once, and logged.
 pub(super) fn started_by_steam() -> bool {
-    std::env::var_os("SteamVirtualGamepadInfo").is_some_and(|path| !path.is_empty())
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let vars: Vec<&str> = STEAM_LAUNCH_VARS
+            .into_iter()
+            .filter(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            .collect();
+        let steam = steam_pid();
+        let parent = steam.is_some_and(|steam| parents_reach(&process_parents(), std::process::id(), steam));
+        tracing::info!(?vars, steam_running = steam.is_some(), steam_is_a_parent = parent, "input: started by Steam?");
+        !vars.is_empty() || parent
+    })
 }
 
-/// Whether the Steam client runs now: the process Steam records under
-/// `HKCU\Software\Valve\Steam\ActiveProcess` (`pid`, 0 once it quits) is
+/// Whether `target` is among the parents of process `from`, by the
+/// `(process, parent)` pairs of `list`; a loop or a missing parent ends it.
+fn parents_reach(list: &[(u32, u32)], from: u32, target: u32) -> bool {
+    let mut at = from;
+    for _ in 0..32 {
+        let Some(&(_, parent)) = list.iter().find(|(process, _)| *process == at) else {
+            return false;
+        };
+        if parent == target {
+            return true;
+        }
+        if parent == 0 || parent == at {
+            return false;
+        }
+        at = parent;
+    }
+    false
+}
+
+/// Every process now and its parent.
+#[cfg(windows)]
+fn process_parents() -> Vec<(u32, u32)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: a snapshot of the process list, closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    // SAFETY: a plain struct, its size set before use.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: the snapshot and an entry with its size set.
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while more {
+        list.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: the snapshot opened above, closed once.
+    unsafe { CloseHandle(snapshot) };
+    list
+}
+
+#[cfg(not(windows))]
+fn process_parents() -> Vec<(u32, u32)> {
+    Vec::new()
+}
+
+/// Whether the Steam client runs now.
+pub(super) fn steam_running() -> bool {
+    steam_pid().is_some()
+}
+
+/// The Steam client's process, when it runs: the one Steam records under
+/// `HKCU\Software\Valve\Steam\ActiveProcess` (`pid`, 0 once it quits), if
 /// still there.
 #[cfg(windows)]
-pub(super) fn steam_running() -> bool {
+fn steam_pid() -> Option<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -122,24 +194,24 @@ pub(super) fn steam_running() -> bool {
         )
     };
     if status != 0 || pid == 0 {
-        return false;
+        return None;
     }
     // SAFETY: a query-only handle, closed below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
-        return false;
+        return None;
     }
     let mut code = 0u32;
     // SAFETY: the handle just opened, room for the code.
     let alive = unsafe { GetExitCodeProcess(process, &mut code) } != 0 && code == STILL_ACTIVE as u32;
     // SAFETY: the handle opened above, closed once.
     unsafe { CloseHandle(process) };
-    alive
+    alive.then_some(pid)
 }
 
 #[cfg(not(windows))]
-pub(super) fn steam_running() -> bool {
-    false
+fn steam_pid() -> Option<u32> {
+    None
 }
 
 /// Per host slot, the family of the real device behind Steam Input's virtual
@@ -205,6 +277,18 @@ mod tests {
             virtual_families(&raw, &info),
             [Some(Family::SteamController2026), None, Some(Family::PlayStation), None]
         );
+    }
+
+    #[test]
+    fn steam_is_found_among_the_parents_through_a_launcher() {
+        // larp.exe (30) <- powershell.exe (20) <- steam.exe (10) <- explorer.exe (5).
+        let list = [(30, 20), (20, 10), (10, 5), (5, 0), (40, 41), (41, 40)];
+        assert!(parents_reach(&list, 30, 10));
+        assert!(parents_reach(&list, 20, 10));
+        assert!(!parents_reach(&list, 10, 30), "children are not parents");
+        assert!(!parents_reach(&list, 30, 99));
+        assert!(!parents_reach(&list, 40, 10), "a loop ends");
+        assert!(!parents_reach(&list, 77, 10), "an unknown process has no parents");
     }
 
     /// Lists what this PC's Raw Input says (Steam Input's virtual pads appear

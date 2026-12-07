@@ -139,6 +139,10 @@ pub(super) struct Config {
     pub gyro_sensitivity: f32,
     /// Times [`PAD_RADIANS`] per trackpad width.
     pub trackpad_sensitivity: f32,
+    /// The right trackpad's turn while aiming, times its usual turn: the
+    /// title narrows the view when aiming and turns the camera less for the
+    /// same motion, which made aiming with the trackpad feel slow.
+    pub trackpad_aim_sensitivity: f32,
     pub invert_y: bool,
     /// The rumble's strength, times the title's (0 to 2).
     pub rumble_strength: f32,
@@ -162,6 +166,8 @@ impl Default for Config {
     /// on a grip, which kept the gyro on whenever the controller was held;
     /// and the rumble is spread over both grips and softened, as the title's
     /// light motor alone (most of its rumble) buzzed in the right grip only.
+    /// From the second test: the right trackpad turns 1.5 times as far while
+    /// aiming.
     fn default() -> Self {
         Self {
             grips: [
@@ -177,6 +183,7 @@ impl Default for Config {
             gyro: Gyro::Aim,
             gyro_sensitivity: 1.0,
             trackpad_sensitivity: 1.0,
+            trackpad_aim_sensitivity: 1.5,
             invert_y: false,
             rumble_strength: 0.8,
             rumble_mix: 0.8,
@@ -240,6 +247,9 @@ impl Config {
         };
         take("steam_gyro_sensitivity", &mut |v| number(v, 0.05..=10.0, &mut config.gyro_sensitivity));
         take("steam_trackpad_sensitivity", &mut |v| number(v, 0.05..=10.0, &mut config.trackpad_sensitivity));
+        take("steam_trackpad_aim_sensitivity", &mut |v| {
+            number(v, 0.1..=5.0, &mut config.trackpad_aim_sensitivity)
+        });
         take("steam_rumble_strength", &mut |v| number(v, 0.0..=2.0, &mut config.rumble_strength));
         take("steam_rumble_mix", &mut |v| number(v, 0.0..=1.0, &mut config.rumble_mix));
         take("steam_invert_y", &mut |v| match v.trim() {
@@ -311,6 +321,9 @@ pub(super) struct Extras {
     pub grip_sense: Option<[bool; 2]>,
     /// The sticks' touch, left and right; `None` when SDL does not say.
     pub stick_touch: Option<[bool; 2]>,
+    /// Whether the player sits in a vehicle, where the left trigger brakes
+    /// instead of aiming (`crate::vehicle::seat`; on foot when unknown).
+    pub in_vehicle: bool,
 }
 
 /// A camera turn in radians: heading (left positive, as the title's
@@ -428,7 +441,8 @@ impl Mapper {
         // The right trackpad: the thumb's motion since the last read, as a mouse.
         let touch = (config.right_pad == RightPad::Camera).then_some(extras.right_touch).flatten();
         if let (Some([x, y]), Some([last_x, last_y])) = (touch, self.right_last) {
-            let scale = PAD_RADIANS * config.trackpad_sensitivity;
+            let aim = if aiming(extras, state) { config.trackpad_aim_sensitivity } else { 1.0 };
+            let scale = PAD_RADIANS * config.trackpad_sensitivity * aim;
             // Thumb right: turn right (heading down); thumb up (y down): look up.
             turn.heading -= (x - last_x) * scale;
             turn.pitch -= (y - last_y) * scale * invert;
@@ -446,9 +460,15 @@ impl Mapper {
     }
 }
 
+/// Whether the player aims: the left trigger past half way, on foot (in a
+/// vehicle it brakes). `state` with the bindings applied.
+fn aiming(extras: &Extras, state: &PadState) -> bool {
+    !extras.in_vehicle && state.left_trigger > 0.5
+}
+
 /// Whether the gyro turns the camera now (`state` with the bindings applied).
 fn gyro_on(mode: Gyro, extras: &Extras, state: &PadState) -> bool {
-    let aiming = state.left_trigger > 0.5;
+    let aiming = aiming(extras, state);
     match mode {
         Gyro::Grip => extras.grip_sense.map_or(aiming, |[left, right]| left || right),
         Gyro::Stick => extras.stick_touch.map_or(aiming, |[_, right]| right),
@@ -506,6 +526,7 @@ mod tests {
             ("steam_gyro", "aim"),
             ("steam_gyro_sensitivity", "2.5"),
             ("steam_trackpad_sensitivity", "99"),
+            ("steam_trackpad_aim_sensitivity", "2"),
             ("steam_invert_y", "1"),
             ("steam_rumble_strength", "0.5"),
             ("steam_rumble_mix", "1.5"),
@@ -519,6 +540,7 @@ mod tests {
         assert_eq!(config.gyro, Gyro::Aim);
         assert_eq!(config.gyro_sensitivity, 2.5);
         assert_eq!(config.trackpad_sensitivity, 1.0, "out of range keeps the default");
+        assert_eq!(config.trackpad_aim_sensitivity, 2.0);
         assert!(config.invert_y);
         assert_eq!(config.rumble_strength, 0.5);
         assert_eq!(config.rumble_mix, 0.8, "out of range keeps the default");
@@ -752,5 +774,49 @@ mod tests {
             ..config
         };
         assert_eq!(off.rumble(FULL, FULL), (0, 0));
+    }
+
+    #[test]
+    fn the_right_trackpad_turns_further_while_aiming_on_foot_only() {
+        let config = Config::default();
+        let touch = |x: f32| Extras {
+            right_touch: Some([x, 0.5]),
+            ..Default::default()
+        };
+        let swipe = |extras_at: &dyn Fn(f32) -> Extras, state: &mut PadState| {
+            let mut mapper = Mapper::default();
+            mapper.map(&config, &extras_at(0.5), state, 0.01);
+            mapper.map(&config, &extras_at(0.6), state, 0.01).heading
+        };
+        let free = swipe(&touch, &mut PadState::default());
+        assert!((free + 0.1 * PAD_RADIANS).abs() < 1e-5, "{free}");
+        let aiming = || PadState {
+            left_trigger: 0.9,
+            ..Default::default()
+        };
+        let aimed = swipe(&touch, &mut aiming());
+        assert!((aimed - free * 1.5).abs() < 1e-5, "{aimed} vs {free}");
+        // In a vehicle the left trigger brakes: no aiming speed.
+        let driving = |x: f32| Extras {
+            in_vehicle: true,
+            ..touch(x)
+        };
+        let braking = swipe(&driving, &mut aiming());
+        assert!((braking - free).abs() < 1e-6, "{braking} vs {free}");
+    }
+
+    #[test]
+    fn braking_in_a_vehicle_does_not_turn_the_gyro_on() {
+        let config = Config::default();
+        let driving = Extras {
+            gyro: Some([0.0, 10f32.to_radians(), 0.0]),
+            in_vehicle: true,
+            ..Default::default()
+        };
+        let braking = &mut PadState {
+            left_trigger: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(Mapper::default().map(&config, &driving, braking, 0.01), Turn::default());
     }
 }

@@ -136,29 +136,33 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ## 4. Steam Controller (2026)
 
-The Steam Controller (2026) (USB ids `28DE:1302`–`1305`, the Steam Controller Puck included) reaches the game one of two ways. Both give the game its pad rumble and Steam Controller button names; they differ in what else the controller can do and in what has to run. **Status:** the `SDL3.dll` way has been tried in the game once (SDL 3.4.22, a Puck): every button, grip and trackpad worked; the gyro and rumble defaults below were changed after that test and are not yet tried again. The Steam way has not been tried in the game.
+The Steam Controller (2026) (USB ids `28DE:1302`–`1305`, the Steam Controller Puck included) reaches the game in one of two ways: larp reads the controller itself through `SDL3.dll`, or Steam Input hands the game an emulated Xbox pad. Both give the game its rumble and Steam Controller button names; only the first gives larp the rear buttons, trackpads and gyro.
 
-| | Through Steam (Steam Input) | Through `SDL3.dll` (no Steam needed) |
+**Status:** larp reading the controller itself has been tried in the game (SDL 3.4.22, a Puck, Steam quit): every button, grip and trackpad worked; the gyro, rumble and trackpad-aiming defaults below were changed after those tests and are not tried again yet. Through Steam Input (Steam Input on): the buttons and trackpads worked; the rear buttons and the gyro did nothing with the shortcut's default Steam layout. Starting from Steam with Steam Input off has not been tried yet.
+
+| | larp reads the controller (`SDL3.dll`) | Steam Input on |
 |---|---|---|
-| What the game reads | Steam's emulated Xbox pad (XInput), laid out the way your Steam Input configuration for the game says | The controller itself, through SDL 3.4's Steam Controller driver |
-| Rear grip buttons L4 / R4 / L5 / R5, trackpads, gyro | Whatever your Steam Input configuration binds them to (for example *Gyro to Joystick Camera* for gyro aiming) | Read by larp: see the `steam_*` settings below |
-| Trackpads, their clicks, Grip Sense, stick touch | Steam Input's own activators | Read by larp with SDL **3.4.10 or newer** |
-| Rumble | Steam turns the game's rumble into the controller's haptics | Sent as the controller's own rumble command, spread over both grips and softened (`steam_rumble_*`) |
-| Needs | the game started **from Steam** (a non-Steam game shortcut) | `SDL3.dll` in `Larp\bin\` (or `LARP_SDL_PATH`), and Steam **not** turning the controller into keys and mouse at the same time |
+| What the game reads | The controller itself, through SDL 3.4's Steam Controller driver | Steam's emulated Xbox pad (XInput), laid out the way the Steam Input layout for the game says |
+| Rear grip buttons L4 / R4 / L5 / R5, trackpads, gyro | Read by larp: see the `steam_*` settings below (trackpads, their clicks, Grip Sense and stick touch need SDL **3.4.10 or newer**) | Only what the Steam Input layout binds them to; the emulated pad has no rear buttons or gyro of its own |
+| Rumble | Sent as the controller's own rumble command, spread over both grips and softened (`steam_rumble_*`) | Steam turns the game's rumble into the controller's haptics |
+| Start it | From Steam with **Steam Input off** for the game, or without Steam (Steam quit, or its Desktop Layout set to nothing) | From Steam with Steam Input on |
 
-### Through Steam
+### larp reads the controller (recommended)
 
-1. In Steam, add the file you start the game with as a **non-Steam game**, open its controller settings and set **Steam Input** to on.
-2. Start the game from that Steam shortcut. Steam hands the game an emulated Xbox pad and tells larp which real controller is behind it (Valve's documented Raw Input device name and the `SteamVirtualGamepadInfo` file). `Larp\logs\play.log` shows `host pads: Steam Input's virtual pad` with `real="Steam Controller (2026)"` when that worked.
-3. Not tested yet: whether Steam's overlay reaches `larp.exe` when the shortcut starts a launcher that then starts `larp.exe`. If `play.log` has no such line, Steam Input does not reach the game that way; use `SDL3.dll` instead.
+1. Put `SDL3.dll` from an official [SDL release](https://github.com/libsdl-org/SDL/releases) (`SDL3-<version>-win32-x64.zip`, **3.4.10 or newer** for the trackpads, their clicks, Grip Sense and the sticks' touch; 3.4.0–3.4.8 read the grip buttons and the gyro only) into `Larp\bin\`, as in section 3.
+2. Start the game one of these ways:
+   - **From Steam, Steam Input off.** Steam only adds `.exe` files: add `Larp\bin\larp.exe` as a **non-Steam game**, then in its **Properties → Shortcut** set **TARGET** to `"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"`, **START IN** to your `Larp\bin` folder, and **LAUNCH OPTIONS** to `-NoProfile -ExecutionPolicy Bypass -File "<your Larp folder>\bin\launch.ps1"` (the script `series-x.cmd` runs). In **Properties → Controller**, turn **Steam Input off**. `play.log` then shows `host pads: started by Steam with Steam Input off for this game`.
+   - **Without Steam:** quit Steam, or set Steam's **Desktop Layout** for the controller to nothing, and start `series-x.cmd`.
+3. If Steam runs and did not start the game, Steam's Desktop Layout also turns the controller into keys and mouse moves, and the game gets both: `play.log` warns (`the Steam client is running and did not start this game`).
+4. `play.log` shows `host pads: Steam Controller (2026): its grips, trackpads and gyro are read` when the controller connects, and `controls.ini: Steam Controller (2026) settings` with the settings in use.
+
+### Steam Input on
+
+Start the game from a Steam shortcut (as above) with Steam Input on. Steam hands the game an emulated Xbox pad and tells larp which controller is behind it (Valve's documented Raw Input device name and the `SteamVirtualGamepadInfo` file), so the prompts still show the Steam Controller's names. `play.log` shows `host pads: Steam Controller (2026) through Steam Input`. The rear buttons, the trackpads and the gyro do only what the shortcut's Steam Input layout binds them to (Steam's controller layout editor: for example the rear buttons to pad buttons, and the gyro *as joystick* with an activator such as the left trigger); larp's `steam_*` settings do not apply.
 
 larp does **not** use Steam's Steam Input API (action sets, Steam's own glyph images, `TriggerVibration` / `TriggerSimpleHapticEvent`): that API needs `steam_api64.dll` and a Steam app ID for the running game, and GTA VI on PC through larp is not a Steam app. larp does not make one up.
 
-### Through `SDL3.dll`
-
-1. Put `SDL3.dll` from an official [SDL release](https://github.com/libsdl-org/SDL/releases) (`SDL3-<version>-win32-x64.zip`, **3.4.10 or newer** for the trackpads, their clicks, Grip Sense and the sticks' touch; 3.4.0–3.4.8 read the grip buttons and the gyro only) into `Larp\bin\`, as in section 3.
-2. Steam must not read the controller at the same time: **quit Steam**, or set Steam's **Desktop Layout** for the controller to nothing. Otherwise Steam also turns the controller into keys and mouse moves, and the game gets both. `play.log` warns about this (`the Steam client is running and did not start this game`). Started from Steam, SDL is told by Steam which real devices to leave alone and reads Steam's emulated pad instead, so nothing is read twice (SDL's documented behaviour; not tried here).
-3. `play.log` shows `host pads: Steam Controller (2026): its grips, trackpads and gyro are read` when the controller connects, and `controls.ini: Steam Controller (2026) settings` with the settings in use.
+### The controller's settings (`controls.ini`)
 
 The sticks, A / B / X / Y, the D-pad, the triggers, the bumpers, View and Menu act as on an Xbox pad. The rest, set in `controls.ini` (see [`controls.example.ini`](controls.example.ini)):
 
@@ -169,12 +173,13 @@ The sticks, A / B / X / Y, the D-pad, the triggers, the bumpers, View and Menu a
 | L5 (lower left grip) | L3 + R3: focus / special | `steam_l5` |
 | R5 (lower right grip) | B: crouch | `steam_r5` |
 | Left trackpad | press a side to press that D-pad direction | `steam_left_pad` = `dpad` / `click` / `off`, `steam_left_pad_click` |
-| Right trackpad | the thumb's movement turns the camera; a press is R3 | `steam_right_pad` = `camera` / `click` / `off`, `steam_right_pad_click`, `steam_trackpad_sensitivity` |
-| Gyro | turns the camera while aiming (left trigger past half way) | `steam_gyro` = `aim` / `grip` / `stick` / `always` / `off`, `steam_gyro_sensitivity` |
+| Right trackpad | the thumb's movement turns the camera, 1.5 times as far while aiming; a press is R3 | `steam_right_pad` = `camera` / `click` / `off`, `steam_right_pad_click`, `steam_trackpad_sensitivity`, `steam_trackpad_aim_sensitivity` (0.1–5, default 1.5) |
+| Gyro | turns the camera while aiming (left trigger past half way, on foot) | `steam_gyro` = `aim` / `grip` / `stick` / `always` / `off`, `steam_gyro_sensitivity` |
 | Rumble | both grips, the right (light motor) a little more; 80 % strength | `steam_rumble_strength` (0–2, default 0.8), `steam_rumble_mix` (0–1, default 0.8) |
 | Camera up / down from gyro and trackpad | not inverted | `steam_invert_y` |
 
 - A binding names pad controls, several joined with `+`: `a b x y lb rb ls rs lt rt view menu up down left right` (or `l1 r1 l3 r3 l2 r2 back start select dpad_up …`), or `none`.
+- "Aiming" is the left trigger past half way **on foot**: in a vehicle the left trigger brakes, and neither the gyro nor the trackpad's aiming speed comes on (where larp can read the seat, build `1.0.2.1`).
 - `steam_gyro`: `aim` (the default) = while aiming with the left trigger; `grip` = while either grip is touched (Grip Sense; it reports a touch, not how hard you hold, so in practice the gyro is on whenever you hold the controller; with an SDL older than 3.4.10, which does not report it, while aiming); `stick` = while the right thumb rests on its stick (same fallback); `always`; `off`. The gyro's drift is measured while the controller lies still and taken off.
 - `steam_rumble_mix`: how much of each grip's rumble also goes to the other grip. The game has a heavy motor (sent to the left grip) and a light one (the right grip), and most of its rumble is on the light one: at `0` it stays in the right hand, at `1` both hands get the same, at the default `0.8` each grip keeps 60 % of its own and takes 40 % of the other's. `steam_rumble_strength` then scales both (`0` turns the rumble off).
 - The gyro and right trackpad turn the camera through larp's direct camera hook (the one `LARP_MOUSE_CAMERA=direct` uses), only in builds that hook knows (`1.0.2.1`). A turn is dropped, not saved for later, while the game is not asking for the camera (menus, the map), while a weapon or radio wheel is open, and while the `F10` menu is open. `play.log` shows `mouse camera: direct 1:1 camera hook installed` with `steam_controller=true` when it is in.
@@ -190,7 +195,7 @@ The game's two rumble motors (low and high frequency) go to the controller: Stea
 
 ### Limits
 
-- Tried in the game once, through `SDL3.dll`: the buttons, grips and trackpads. The new gyro and rumble defaults and the Steam route are covered by unit tests only.
+- Tried in the game: larp reading the controller with Steam quit (buttons, grips, trackpads), and Steam Input on (buttons, trackpads). The new gyro, rumble and trackpad-aiming defaults, and starting from Steam with Steam Input off, are covered by unit tests only.
 - Prompts already on screen change to the newly used device's names when the game next loads them (a screen opened again, the next hint).
 - The Steam Controller (2015) and the Steam Deck: SDL reads them as pads; their extra controls are not read by larp. The Steam Deck's prompts use the same L1 / R1 names.
 
