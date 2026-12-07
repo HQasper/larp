@@ -43,10 +43,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use larp_core::steampad::{self, Family};
 
-use super::steamcontroller::{self, Extras, Mapper, Reader};
+use super::steamcontroller::{self, Extras, HapticRumble, Mapper, Reader};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, devices, host, lock, steaminput,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, devices, haptics, host, lock,
+    steaminput,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -61,6 +62,11 @@ const START_WAIT: Duration = Duration::from_secs(10);
 /// the title changes it, and ends by itself should this thread stop.
 const RUMBLE_HOLD_MS: u32 = 2000;
 const RUMBLE_RESEND: Duration = Duration::from_secs(1);
+/// A Steam Controller (2026)'s grips follow the title's haptic sounds: a new
+/// speed goes out at most this often (SDL sends each as a report of its own)
+/// and only when one grip's moved by at least [`RUMBLE_STEP`].
+const RUMBLE_FOLLOW: Duration = Duration::from_millis(10);
+const RUMBLE_STEP: u16 = 1024;
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 #[cfg(test)]
@@ -514,8 +520,33 @@ struct Pad {
     steam: Option<Steam>,
     /// The state last written to the snapshot.
     state: PadState,
-    /// The speeds being held, and when they were last sent.
+    /// The motor speeds the title asked for last.
+    asked: (u16, u16),
+    /// The speeds being held (for a Steam Controller (2026), its grips'),
+    /// and when they were last sent; none while the pad is still.
     rumble: Option<((u16, u16), Instant)>,
+}
+
+/// Whether `speeds` go out now, the pad holding `held` (sent when): when the
+/// title asked for speeds this tick (`asked`, as XInput does each time), when
+/// they stop, when a grip that follows the haptic sounds moved far enough
+/// or stopped or started (and the last went out long enough ago), and again
+/// after [`RUMBLE_RESEND`] so SDL holds them.
+fn rumble_due(
+    held: Option<((u16, u16), Instant)>,
+    speeds: (u16, u16),
+    asked: bool,
+    now: Instant,
+) -> bool {
+    let Some((last, sent)) = held else {
+        return asked || speeds != (0, 0);
+    };
+    let since = now.saturating_duration_since(sent);
+    let moved = |was: u16, is: u16| was.abs_diff(is) >= RUMBLE_STEP || (was == 0) != (is == 0);
+    asked
+        || speeds == (0, 0)
+        || ((moved(last.0, speeds.0) || moved(last.1, speeds.1)) && since >= RUMBLE_FOLLOW)
+        || since >= RUMBLE_RESEND
 }
 
 /// How SDL says whether a grip or a stick is touched.
@@ -532,6 +563,8 @@ enum Touches {
 /// A Steam Controller (2026) SDL reads.
 struct Steam {
     mapper: Mapper,
+    /// Its grips' rumble from the title's haptic sounds.
+    haptic: HapticRumble,
     gyro: bool,
     touchpads: c_int,
     touches: Touches,
@@ -583,6 +616,7 @@ impl Steam {
         }
         Steam {
             mapper: Mapper::default(),
+            haptic: HapticRumble::default(),
             gyro,
             touchpads,
             touches,
@@ -730,6 +764,12 @@ struct Thread<'a> {
     left_out: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// The title's haptic sounds for a Steam Controller (2026)'s grips:
+    /// whether they are noted, when they were last taken, and whether they
+    /// have reached the grips (said once).
+    haptics_on: bool,
+    haptics_taken: Instant,
+    haptics_heard: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -758,6 +798,9 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         larp_reads,
         left_out: Vec::new(),
         rumble_refused: false,
+        haptics_on: false,
+        haptics_taken: Instant::now(),
+        haptics_heard: false,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -803,6 +846,10 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            if self.haptics_on && self.pads.iter().flatten().all(|pad| pad.steam.is_none()) {
+                self.haptics_on = false;
+                haptics::measure_peaks(false);
+            }
         }
         self.refused.retain(|id| listed.contains(id));
         self.left_out.retain(|id| listed.contains(id));
@@ -888,7 +935,9 @@ impl Thread<'_> {
             );
             let steam = match (family, emulated) {
                 (Family::SteamController2026, false) => {
-                    Some(Steam::open(&self.api, &self.newer, self.version, gamepad, slot))
+                    let steam = Steam::open(&self.api, &self.newer, self.version, gamepad, slot);
+                    self.hear_haptics(slot);
+                    Some(steam)
                 }
                 (Family::SteamController2026, true) => {
                     if self.larp_reads {
@@ -918,6 +967,7 @@ impl Thread<'_> {
                 emulated,
                 steam,
                 state: PadState::default(),
+                asked: (0, 0),
                 rumble: None,
             };
             let (state, _) = read_pad(&self.api, &self.newer, &self.steam_config, &mut pad);
@@ -965,28 +1015,78 @@ impl Thread<'_> {
         }
     }
 
+    /// Starts noting the title's haptic sounds for the Steam Controller
+    /// (2026) in `slot`, when `steam_rumble_source` wants them, and says how.
+    fn hear_haptics(&mut self, slot: usize) {
+        if !self.steam_config.wants_haptics() {
+            tracing::info!(
+                slot,
+                "host pads: Steam Controller (2026) rumble: the game's rumble (steam_rumble_source = game)"
+            );
+            return;
+        }
+        if haptics::measure_peaks(true) {
+            self.haptics_on = true;
+            tracing::info!(
+                slot,
+                source = ?self.steam_config.rumble_source,
+                "host pads: Steam Controller (2026) rumble: the game's haptic sounds too, each grip its own side \
+                 (steam_rumble_source)"
+            );
+        } else {
+            haptics::measure_peaks(false);
+            tracing::warn!(
+                slot,
+                "host pads: Steam Controller (2026) rumble: the game's haptic sounds cannot be heard (no mixer hook: \
+                 LARP_DS_HAPTICS=0, LARP_DUALSENSE=0 or another build); the grips get the game's rumble alone"
+            );
+        }
+    }
+
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops. A Steam
     /// Controller (2026) gets them spread over both grips and at the
-    /// strength `controls.ini` asks for ([`steamcontroller::Config::rumble`]).
+    /// strength `controls.ini` asks for ([`steamcontroller::Config::rumble`]),
+    /// and, as `steam_rumble_source` says, each grip the title's haptic
+    /// sounds of its side ([`steamcontroller::Config::grip_rumble`]).
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        let now = Instant::now();
+        let (peaks, dt) = if self.haptics_on {
+            let (peaks, frames) = haptics::take_peaks();
+            if !self.haptics_heard && (peaks[0] > 0.0 || peaks[1] > 0.0) {
+                self.haptics_heard = true;
+                tracing::info!(
+                    left = peaks[0],
+                    right = peaks[1],
+                    frames,
+                    "host pads: the game's haptic sounds reach the Steam Controller (2026)'s grips"
+                );
+            }
+            let dt = now.saturating_duration_since(self.haptics_taken).as_secs_f32();
+            self.haptics_taken = now;
+            (peaks, dt)
+        } else {
+            ([0.0; 2], 0.0)
+        };
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
-            let held = pad
-                .rumble
-                .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
-                .map(|(speeds, _)| speeds);
-            let Some(speeds) = asked[slot].or(held) else {
+            if let Some(speeds) = asked[slot] {
+                pad.asked = speeds;
+            }
+            let (low, high) = match &mut pad.steam {
+                Some(steam) if self.haptics_on => {
+                    let haptic = steam.haptic.update(peaks, dt);
+                    self.steam_config.grip_rumble(pad.asked, haptic)
+                }
+                Some(_) => self.steam_config.rumble(pad.asked.0, pad.asked.1),
+                None => pad.asked,
+            };
+            if !rumble_due(pad.rumble, (low, high), asked[slot].is_some(), now) {
                 continue;
-            };
-            let (low, high) = if pad.steam.is_some() {
-                self.steam_config.rumble(speeds.0, speeds.1)
-            } else {
-                speeds
-            };
+            }
             let stop = (low, high) == (0, 0);
             // SAFETY: an open gamepad.
             let sent = unsafe {
@@ -1005,7 +1105,7 @@ impl Thread<'_> {
                     self.api.error()
                 );
             }
-            pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+            pad.rumble = (!stop).then_some(((low, high), now));
         }
     }
 
@@ -1108,6 +1208,33 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn rumble_goes_out_when_asked_or_when_the_grips_follow_a_sound_far_enough() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        // Still: the title's asking goes out, a stop too (as XInput); a
+        // haptic sound starting goes out at once; silence does not.
+        assert!(rumble_due(None, (0, 0), true, t0));
+        assert!(rumble_due(None, (0, 2_000), false, t0));
+        assert!(!rumble_due(None, (0, 0), false, t0));
+        let held = Some(((10_000, 20_000), t0));
+        // The title asks: out, whatever it asks and however soon.
+        assert!(rumble_due(held, (10_000, 20_000), true, ms(1)));
+        // A stop: out at once.
+        assert!(rumble_due(held, (0, 0), false, ms(1)));
+        // Following a sound: a small move waits for the next resend ...
+        assert!(!rumble_due(held, (10_500, 20_000), false, ms(50)));
+        assert!(rumble_due(held, (10_500, 20_000), false, ms(1_000)));
+        // ... a big one goes out, but not twice within RUMBLE_FOLLOW ...
+        assert!(!rumble_due(held, (30_000, 20_000), false, ms(5)));
+        assert!(rumble_due(held, (30_000, 20_000), false, ms(10)));
+        // ... and one grip stopping or starting goes out however small.
+        assert!(rumble_due(held, (0, 20_000), false, ms(10)));
+        let one = Some(((0, 20_000), t0));
+        assert!(rumble_due(one, (300, 20_000), false, ms(10)));
+        assert!(!rumble_due(one, (0, 20_300), false, ms(10)));
     }
 
     #[test]

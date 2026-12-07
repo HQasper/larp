@@ -137,6 +137,21 @@ pub(super) enum Reader {
     Steam,
 }
 
+/// What the grips rumble with (`steam_rumble_source`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RumbleSource {
+    /// The title's rumble: its two motors' speeds, spread over the grips as
+    /// `steam_rumble_mix` says.
+    Game,
+    /// The title's haptic sounds (the ones a DualSense plays on its
+    /// actuators): each grip follows its own side, so a sound on the left is
+    /// felt in the left hand.
+    Haptics,
+    /// Per grip, the stronger of the two: the title's rumble where it is
+    /// strong, the haptic sounds' side where they are.
+    Both,
+}
+
 /// The `steam_*` settings of `controls.ini`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Config {
@@ -167,7 +182,60 @@ pub(super) struct Config {
     /// the title sends it (its heavy motor in the left grip, its light one in
     /// the right), 1 the same in both grips.
     pub rumble_mix: f32,
+    pub rumble_source: RumbleSource,
+    /// The haptic sounds' rumble, times its usual (0 to 4), before
+    /// `rumble_strength`: how strongly they come through next to the
+    /// title's rumble.
+    pub haptics_strength: f32,
     pub reader: Reader,
+}
+
+/// A haptic sound peak at which a grip rumbles at full speed: about -6 dBFS
+/// (the title's loudest haptic events peak around -5 dBFS, see `haptics`).
+const HAPTIC_FULL: f32 = 0.5;
+/// A side quieter than this (-40 dBFS) leaves its grip still, so faint
+/// textures do not keep the grips humming.
+const HAPTIC_FLOOR: f32 = 0.01;
+/// How long a side's level holds after the peak that set it: the title
+/// mixes a frame every 5.3 ms, so a steady sound holds a steady speed rather
+/// than a flutter between its frames.
+const HAPTIC_HOLD: f32 = 0.012;
+/// How fast a grip's haptic rumble fades once its sound stops, after the
+/// hold: to about a third in this many seconds. A motor cannot show a click
+/// of a few milliseconds; held this long it is felt as a tap.
+const HAPTIC_RELEASE: f32 = 0.05;
+
+/// The title's haptic sounds as the grips' rumble: each side's level, which
+/// follows the sound's peaks up at once, holds, and fades after them.
+#[derive(Debug, Default)]
+pub(super) struct HapticRumble {
+    level: [f32; 2],
+    /// Seconds since a peak last set each side's level.
+    quiet: [f32; 2],
+}
+
+impl HapticRumble {
+    /// Takes each side's loudest sample since the last call, `dt` seconds
+    /// ago, and gives each grip's speed (0 to 1) before the strengths.
+    pub(super) fn update(&mut self, peaks: [f32; 2], dt: f32) -> [f32; 2] {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let mut speeds = [0.0; 2];
+        for side in 0..2 {
+            let (level, quiet) = (&mut self.level[side], &mut self.quiet[side]);
+            *quiet += dt;
+            let fading = dt.min(*quiet - HAPTIC_HOLD);
+            if fading > 0.0 {
+                *level *= (-fading / HAPTIC_RELEASE).exp();
+            }
+            let peak = peaks[side];
+            if peak.is_finite() && peak > 0.0 && peak >= *level {
+                *level = peak;
+                *quiet = 0.0;
+            }
+            speeds[side] = ((*level - HAPTIC_FLOOR) / (HAPTIC_FULL - HAPTIC_FLOOR)).clamp(0.0, 1.0);
+        }
+        speeds
+    }
 }
 
 /// How far the camera turns for a thumb moved across the whole right
@@ -188,8 +256,12 @@ impl Default for Config {
     /// aiming. From the fourth (larp reading the controller in a game Steam
     /// started): the trackpad felt fast, no slower while aiming than not (the
     /// 1.5 undid the title's narrower view), and a resting thumb shook the
-    /// camera; so it turns 0.6 times as far, 0.7 times that while aiming, and
-    /// only once the thumb has moved 1 % of the pad's width.
+    /// camera; so it turns only once the thumb has moved 1 % of the pad's
+    /// width. From the fifth: the camera stays still under a resting thumb,
+    /// but 0.6 and 0.7 times that while aiming felt no different from not
+    /// aiming (the title's own slower turn while aiming seems to go with its
+    /// narrower view, so on screen the speed looks about the same): 0.5, and
+    /// 0.4 times that while aiming.
     fn default() -> Self {
         Self {
             grips: [
@@ -204,12 +276,14 @@ impl Default for Config {
             right_pad_click: Binding::buttons(RIGHT_STICK),
             gyro: Gyro::Aim,
             gyro_sensitivity: 1.0,
-            trackpad_sensitivity: 0.6,
-            trackpad_aim_sensitivity: 0.7,
+            trackpad_sensitivity: 0.5,
+            trackpad_aim_sensitivity: 0.4,
             trackpad_deadzone: 0.01,
             invert_y: false,
             rumble_strength: 0.8,
             rumble_mix: 0.8,
+            rumble_source: RumbleSource::Both,
+            haptics_strength: 1.0,
             reader: Reader::Larp,
         }
     }
@@ -277,6 +351,16 @@ impl Config {
         take("steam_trackpad_deadzone", &mut |v| number(v, 0.0..=0.1, &mut config.trackpad_deadzone));
         take("steam_rumble_strength", &mut |v| number(v, 0.0..=2.0, &mut config.rumble_strength));
         take("steam_rumble_mix", &mut |v| number(v, 0.0..=1.0, &mut config.rumble_mix));
+        take("steam_haptics_strength", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_strength));
+        take("steam_rumble_source", &mut |v| {
+            config.rumble_source = match v.trim().to_ascii_lowercase().as_str() {
+                "game" | "rumble" => RumbleSource::Game,
+                "haptics" | "haptic" | "sound" => RumbleSource::Haptics,
+                "both" => RumbleSource::Both,
+                _ => return false,
+            };
+            true
+        });
         take("steam_reader", &mut |v| {
             config.reader = match v.trim().to_ascii_lowercase().as_str() {
                 "larp" => Reader::Larp,
@@ -318,6 +402,33 @@ impl Config {
             speed.round().clamp(0.0, f32::from(u16::MAX)) as u16
         };
         (side(low, high), side(high, low))
+    }
+
+    /// The left and right grips' speeds for the title's rumble `game` (its
+    /// heavy and light motors' speeds) and its haptic sounds `haptic` (each
+    /// grip's speed from [`HapticRumble`]), as `rumble_source` says. Taking
+    /// the stronger of the two rather than their sum, a jolt both carry is
+    /// not felt twice as hard.
+    pub(super) fn grip_rumble(&self, game: (u16, u16), haptic: [f32; 2]) -> (u16, u16) {
+        let game = match self.rumble_source {
+            RumbleSource::Haptics => (0, 0),
+            RumbleSource::Game | RumbleSource::Both => self.rumble(game.0, game.1),
+        };
+        if self.rumble_source == RumbleSource::Game {
+            return game;
+        }
+        let strength = self.rumble_strength.clamp(0.0, 2.0);
+        let full = f32::from(u16::MAX);
+        let haptics = self.haptics_strength.clamp(0.0, 4.0);
+        let sound = |speed: f32| {
+            ((speed * haptics).clamp(0.0, 1.0) * strength * full).round().min(full) as u16
+        };
+        (game.0.max(sound(haptic[0])), game.1.max(sound(haptic[1])))
+    }
+
+    /// Whether the grips want the title's haptic sounds.
+    pub(super) fn wants_haptics(&self) -> bool {
+        self.rumble_source != RumbleSource::Game
     }
 }
 
@@ -566,6 +677,7 @@ mod tests {
         assert_eq!(config.grips[3].buttons, B, "R5 crouches (B)");
         assert_eq!(config.gyro, Gyro::Aim, "the gyro aims while aiming only");
         assert_eq!(config.reader, Reader::Larp, "larp reads the controller, Steam started or not");
+        assert_eq!(config.rumble_source, RumbleSource::Both);
         assert!(config.turns_camera());
     }
 
@@ -587,6 +699,8 @@ mod tests {
             ("steam_rumble_strength", "0.5"),
             ("steam_rumble_mix", "1.5"),
             ("steam_reader", "steam_input"),
+            ("steam_rumble_source", "Haptics"),
+            ("steam_haptics_strength", "1.5"),
         ]));
         assert_eq!(config.grips[0], Binding::buttons(X));
         assert!(config.grips[1].right_trigger);
@@ -596,13 +710,15 @@ mod tests {
         assert_eq!(config.right_pad, RightPad::Off);
         assert_eq!(config.gyro, Gyro::Aim);
         assert_eq!(config.gyro_sensitivity, 2.5);
-        assert_eq!(config.trackpad_sensitivity, 0.6, "out of range keeps the default");
+        assert_eq!(config.trackpad_sensitivity, 0.5, "out of range keeps the default");
         assert_eq!(config.trackpad_aim_sensitivity, 2.0);
         assert_eq!(config.trackpad_deadzone, 0.03);
         assert!(config.invert_y);
         assert_eq!(config.rumble_strength, 0.5);
         assert_eq!(config.rumble_mix, 0.8, "out of range keeps the default");
         assert_eq!(config.reader, Reader::Steam);
+        assert_eq!(config.rumble_source, RumbleSource::Haptics);
+        assert_eq!(config.haptics_strength, 1.5);
         assert_eq!(
             refused,
             ["steam_l5 = jump", "steam_trackpad_sensitivity = 99", "steam_rumble_mix = 1.5"]
@@ -840,6 +956,87 @@ mod tests {
     }
 
     #[test]
+    fn a_haptic_sound_rumbles_its_own_side_and_fades_after_it() {
+        let mut haptic = HapticRumble::default();
+        // A loud sound on the left only: the left grip at full, the right still.
+        assert_eq!(haptic.update([0.5, 0.0], 0.001), [1.0, 0.0]);
+        // Gone: the left holds a moment, then fades over tens of milliseconds.
+        assert_eq!(haptic.update([0.0, 0.0], 0.010)[0], 1.0, "held between the title's frames");
+        let later = haptic.update([0.0, 0.0], 0.040)[0];
+        assert!(later > 0.2 && later < 0.5, "{later}");
+        let gone = haptic.update([0.0, 0.0], 0.200)[0];
+        assert_eq!(gone, 0.0, "still once below the floor");
+        // A faint texture leaves both grips still; a middling one on the right half way.
+        assert_eq!(haptic.update([0.005, 0.009], 0.001), [0.0, 0.0]);
+        let mut haptic = HapticRumble::default();
+        let half = haptic.update([0.0, 0.255], 0.001);
+        assert!(half[0] == 0.0 && (half[1] - 0.5).abs() < 1e-3, "{half:?}");
+        // A louder peak raises the level at once, past full stays full;
+        // a broken sample counts as silence.
+        assert_eq!(haptic.update([0.9, f32::NAN], 0.001)[0], 1.0);
+        assert_eq!(HapticRumble::default().update([f32::INFINITY, f32::NAN], 0.001), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_steady_haptic_sound_holds_a_steady_speed_between_the_titles_frames() {
+        // The title mixes a frame each 5.3 ms; SDL's thread reads each 1 ms
+        // and finds a peak only after a frame.
+        let mut haptic = HapticRumble::default();
+        let mut speeds = Vec::new();
+        for tick in 0..100u32 {
+            let frame = tick * 1000 / 5333 != (tick + 1) * 1000 / 5333;
+            let peak = if frame { 0.3 } else { 0.0 };
+            speeds.push(haptic.update([peak, peak], 0.001)[0]);
+        }
+        let steady = &speeds[10..];
+        let (low, high) = steady.iter().fold((f32::MAX, 0f32), |(l, h), &s| (l.min(s), h.max(s)));
+        assert!(high - low < 1e-6 && low > 0.5, "{low} .. {high}");
+    }
+
+    #[test]
+    fn the_grips_rumble_with_the_stronger_of_the_games_rumble_and_its_haptic_sounds() {
+        const FULL: u16 = u16::MAX;
+        let both = Config {
+            rumble_strength: 1.0,
+            rumble_mix: 0.0,
+            ..Config::default()
+        };
+        assert_eq!(both.rumble_source, RumbleSource::Both);
+        // No haptic sound: the title's rumble as before.
+        assert_eq!(both.grip_rumble((10_000, 20_000), [0.0, 0.0]), both.rumble(10_000, 20_000));
+        // A haptic sound on the left over a weaker rumble: the left grip follows the sound.
+        assert_eq!(both.grip_rumble((10_000, 20_000), [0.5, 0.0]), (32_768, 20_000));
+        // A rumble stronger than the sound wins: not added, so not felt twice.
+        assert_eq!(both.grip_rumble((FULL, 0), [0.5, 0.0]), (FULL, 0));
+        // The strength scales the sounds too.
+        let soft = Config {
+            rumble_strength: 0.5,
+            ..both
+        };
+        assert_eq!(soft.grip_rumble((0, 0), [1.0, 0.5]), (32_768, 16_384));
+        // The haptic strength scales the sounds alone, and stops at full.
+        let loud = Config {
+            haptics_strength: 2.0,
+            ..both
+        };
+        assert_eq!(loud.grip_rumble((10_000, 20_000), [0.25, 0.75]), (32_768, u16::MAX));
+        assert_eq!(loud.rumble(10_000, 20_000), both.rumble(10_000, 20_000));
+        // haptics: the title's rumble left out; game: the sounds left out.
+        let haptics = Config {
+            rumble_source: RumbleSource::Haptics,
+            ..both
+        };
+        assert_eq!(haptics.grip_rumble((FULL, FULL), [0.0, 0.25]), (0, 16_384));
+        assert!(haptics.wants_haptics());
+        let game = Config {
+            rumble_source: RumbleSource::Game,
+            ..both
+        };
+        assert_eq!(game.grip_rumble((10_000, 20_000), [1.0, 1.0]), (10_000, 20_000));
+        assert!(!game.wants_haptics());
+    }
+
+    #[test]
     fn the_right_trackpad_turns_less_while_aiming_on_foot_only() {
         let config = Config::default();
         let touch = |x: f32| Extras {
@@ -851,15 +1048,15 @@ mod tests {
             mapper.map(&config, &extras_at(0.5), state, 0.01);
             mapper.map(&config, &extras_at(0.6), state, 0.01).heading
         };
-        // A tenth of the pad, less the dead zone, at 0.6 of PAD_RADIANS.
+        // A tenth of the pad, less the dead zone, at 0.5 of PAD_RADIANS.
         let free = swipe(&touch, &mut PadState::default());
-        assert!((free + 0.09 * 0.6 * PAD_RADIANS).abs() < 1e-5, "{free}");
+        assert!((free + 0.09 * 0.5 * PAD_RADIANS).abs() < 1e-5, "{free}");
         let aiming = || PadState {
             left_trigger: 0.9,
             ..Default::default()
         };
         let aimed = swipe(&touch, &mut aiming());
-        assert!((aimed - free * 0.7).abs() < 1e-5, "{aimed} vs {free}");
+        assert!((aimed - free * 0.4).abs() < 1e-5, "{aimed} vs {free}");
         assert!(aimed.abs() < free.abs(), "{aimed} vs {free}");
         // In a vehicle the left trigger brakes: no aiming speed.
         let driving = |x: f32| Extras {

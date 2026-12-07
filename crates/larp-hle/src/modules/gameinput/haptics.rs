@@ -28,6 +28,12 @@
 //! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1`
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
+//!
+//! A Steam Controller (2026) gets the same sounds as rumble (its grips take
+//! only a speed each through SDL): while one is read and
+//! `steam_rumble_source` is not `game`, the hook also notes each side's
+//! loudest sample ([`take_peaks`]), and SDL's thread turns those into the
+//! left and right grips' speeds (`steamcontroller::HapticRumble`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
@@ -78,6 +84,64 @@ static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+/// Whether the hook notes the group's peaks, for a Steam Controller (2026).
+static MEASURE: AtomicBool = AtomicBool::new(false);
+static PEAKS: Peaks = Peaks::new();
+
+/// The loudest sample of each side of the `PadHaptics` group since they were
+/// last taken. Kept as f32 bits: a non-negative f32's bits order as the
+/// number does, so the mixer thread can raise them with `fetch_max` and the
+/// reader take them with `swap`, neither waiting on the other.
+struct Peaks {
+    left: AtomicU32,
+    right: AtomicU32,
+    /// Frames noted, for the log.
+    frames: AtomicU32,
+}
+
+impl Peaks {
+    const fn new() -> Self {
+        Self {
+            left: AtomicU32::new(0),
+            right: AtomicU32::new(0),
+            frames: AtomicU32::new(0),
+        }
+    }
+
+    fn note(&self, left: &[f32], right: &[f32]) {
+        // `max` passes over NaN; an infinite sample counts as none.
+        let loudest = |samples: &[f32]| {
+            samples.iter().map(|s| s.abs()).filter(|s| s.is_finite()).fold(0.0f32, f32::max)
+        };
+        self.left.fetch_max(loudest(left).to_bits(), Ordering::Relaxed);
+        self.right.fetch_max(loudest(right).to_bits(), Ordering::Relaxed);
+        self.frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> [f32; 2] {
+        [
+            f32::from_bits(self.left.swap(0, Ordering::Relaxed)),
+            f32::from_bits(self.right.swap(0, Ordering::Relaxed)),
+        ]
+    }
+}
+
+/// Turns noting the `PadHaptics` group's peaks on or off (on while a Steam
+/// Controller (2026) wants its rumble from them); whether they can come at
+/// all, that is whether the mixer hook is in.
+pub(super) fn measure_peaks(on: bool) -> bool {
+    MEASURE.store(on, Ordering::Release);
+    if !on {
+        PEAKS.take();
+    }
+    HOOKED.load(Ordering::Acquire)
+}
+
+/// Each side's loudest sample (0 to 1, more when the title clips) since the
+/// last call, 0 when the title played nothing; and the frames noted so far.
+pub(super) fn take_peaks() -> ([f32; 2], u32) {
+    (PEAKS.take(), PEAKS.frames.load(Ordering::Relaxed))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HapticsSetting {
@@ -227,7 +291,7 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    if ACTIVE.load(Ordering::Relaxed) {
+    if ACTIVE.load(Ordering::Relaxed) || MEASURE.load(Ordering::Relaxed) {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
@@ -241,7 +305,8 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
     unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
 }
 
-/// Copies the group's frame into the ring.
+/// Copies the group's frame into the ring (for a DualSense) and notes its
+/// peaks (for a Steam Controller (2026)), as each is on.
 ///
 /// # Safety
 /// `group` is the title's `PadHaptics` group, during its output step.
@@ -272,7 +337,12 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
+        if MEASURE.load(Ordering::Relaxed) {
+            PEAKS.note(left, right);
+        }
+        if ACTIVE.load(Ordering::Relaxed)
+            && let Some(ring) = lock().as_mut()
+        {
             ring.push(left, right);
         }
     }
@@ -417,6 +487,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    MEASURE.store(false, Ordering::Release);
     if let Some(ring) = lock().as_mut() {
         ring.clear();
     }
@@ -527,7 +598,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         start_player();
     } else {
         tracing::info!(
-            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; LARP_DS_HAPTICS=0 disables)"
+            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects, \
+             or feed a Steam Controller (2026)'s grips; LARP_DS_HAPTICS=0 disables)"
         );
     }
 }
@@ -819,6 +891,19 @@ pub(super) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peaks_keep_each_sides_loudest_sample_until_taken() {
+        let peaks = Peaks::new();
+        assert_eq!(peaks.take(), [0.0, 0.0], "nothing played");
+        peaks.note(&[0.1, -0.4, 0.2], &[0.05, 0.0, -0.01]);
+        peaks.note(&[0.3, f32::NAN, 0.0], &[f32::INFINITY, -0.2, 0.1]);
+        assert_eq!(peaks.take(), [0.4, 0.2], "the louder frame's, sign and non-numbers aside");
+        assert_eq!(peaks.take(), [0.0, 0.0], "taken: silence until the next frame");
+        peaks.note(&[0.0; 4], &[0.7; 4]);
+        assert_eq!(peaks.take(), [0.0, 0.7], "one side alone stays on its side");
+        assert_eq!(peaks.frames.load(Ordering::Relaxed), 3);
+    }
 
     #[test]
     fn ring_keeps_order_and_drops_oldest() {
