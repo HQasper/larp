@@ -16,12 +16,27 @@
 //! that group's two channels into a ring; a thread of ours plays the ring on
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
-//! shared mode. Channels 1 and 2 (the pad's speaker) carry the same submix —
-//! on the PS5 build that is what comes out of the pad's speaker (phone rings,
-//! police radio, ...) — at unity gain by default, since the group peaks near
-//! -5 dBFS. `LARP_DS_SPEAKER_GAIN_DB` trims it; `LARP_DS_SPEAKER=0` zeroes
-//! channels 1 and 2 (actuators only). When the group has nothing to play the
-//! title skips it, and the endpoint plays silence.
+//! shared mode. When the group has nothing to play the title skips it, and
+//! the endpoint plays silence.
+//!
+//! The pad's speaker is a different route. The PS5 build makes a second,
+//! mono group named `Pad` right after `PadHaptics` and sends effect route 6
+//! to it (its route switch: 6 -> `Pad`, 7 -> `PadHaptics`); that group is
+//! what its pad speaker plays: the phone's ring and dial tones and the like.
+//! The Xbox build makes no `Pad` group, and its route switch
+//! (`0x144de7250`) returns group 0, the main mix, for route 6; before it
+//! is even asked, the voice path (`0x144de6730`) rewrites route 6 to 2
+//! because the manager says it has no pad speaker. So those sounds play on
+//! the TV. To get the PS5's behaviour we make the same mono
+//! group (by the title's own group constructor, right after `PadHaptics`,
+//! as the PS5 build does), keep route 6 in the voice path instead of the
+//! rewrite to 2, let route 6 take the voice path's ordinary send (its own
+//! branch there makes none), point route 6 of the switch's jump table at it,
+//! and play its frames on channels 1 and 2. Route 6 goes to `Pad` only while
+//! the controller's endpoint is playing; otherwise (no USB pad, haptics off,
+//! `LARP_DS_SPEAKER=0`) it returns 0 as the Xbox build does, and those sounds
+//! stay on the TV. `LARP_DS_SPEAKER_GAIN_DB` sets the speaker's gain (default
+//! 0 dB).
 //!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
@@ -29,9 +44,8 @@
 //! Xbox build applies neither. The default is +8 dB: in play the group peaks
 //! around -5 dBFS, so +14 clips the loudest events, and +8 felt right on a
 //! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1`
-//! logs the group's state once, the levels and frame counts every few
-//! seconds, and — to enumerate which in-game events drive the submix (the
-//! pad speaker's audio on PS5) — the start, level and end of each event:
+//! logs the groups' state once, the levels and frame counts every few
+//! seconds, and the start, level and end of each sound on the pad speaker:
 //! 500-ms windows whose peak is at or above `LARP_HAPTICS_LEVEL_DB`
 //! (default -60 dBFS) are one event; two quiet windows end it.
 //!
@@ -41,10 +55,10 @@
 //! loudest sample ([`take_peaks`]), and SDL's thread turns those into the
 //! left and right grips' speeds (`steamcontroller::HapticRumble`).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -68,6 +82,59 @@ const GROUP_BUFFERS: usize = 0x670;
 const GROUP_CHANNELS: usize = 0x7d0;
 const GROUP_OUTPUT: usize = 0x7b0;
 const GROUP_SENDS: usize = 0x7cc;
+/// In the manager: how many groups its array has room for (u32, 132).
+const GROUP_CAPACITY: usize = 0x10;
+/// In the manager: the groups the mixer runs without an output (pointers)
+/// and their count (i32), which `register_group` appends to.
+const REGISTERED: usize = 0x1240;
+const REGISTERED_COUNT: usize = 0x12d0;
+const REGISTERED_MAX: i32 = ((REGISTERED_COUNT - REGISTERED) / 8) as i32;
+
+/// The pad speaker's group (see the module header).
+///
+/// `PadHaptics`'s maker ends in a tail call to `register_group(manager,
+/// group)`: `jmp 0x1458fbaa0` at this offset, which we point at our own
+/// maker of the `Pad` group.
+const PAD_HAPTICS_TAIL: usize = 0x5cb_302b;
+const PAD_HAPTICS_TAIL_BYTES: [u8; 5] = [0xe9, 0x70, 0x8a, 0xc4, 0xff];
+/// `register_group(manager, group)` and its first instructions.
+const REGISTER_GROUP: usize = 0x58f_baa0;
+const REGISTER_GROUP_PROLOGUE: [u8; 7] = [0x48, 0x63, 0x81, 0xd0, 0x12, 0x00, 0x00];
+/// `create_group(manager, name, channels, u8 1, u8 0, i32 -1) -> group` and
+/// its first instructions; `PadHaptics` is made with 2 channels, the PS5's
+/// `Pad` with 1.
+const CREATE_GROUP: usize = 0x180_e380;
+const CREATE_GROUP_PROLOGUE: [u8; 12] = [
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38,
+];
+/// The route switch's jump table (i32 offsets from the table, for routes 2
+/// to 14) and the two entries we check: route 6's, the switch's `ret` with
+/// group 0, and route 7's, `PadHaptics`.
+const ROUTE_TABLE: usize = 0x674_f470;
+const ROUTE_FIRST: usize = 2;
+const ROUTE_SPEAKER: usize = 6;
+const ROUTE_HAPTICS: usize = 7;
+const ROUTE_NONE_TARGET: usize = 0x4de_7317;
+const ROUTE_HAPTICS_TARGET: usize = 0x4de_7344;
+/// Before the lookup, the voice path (`0x144de6730`) rewrites route 6 to 2
+/// unless the manager's `has pad speaker` (vtable +0x30) says yes, which on
+/// the Xbox build it never does: `mov edi, 2` at this offset, then a jump
+/// back to the lookup. We point it at a stub that loads the route from
+/// [`route_six_slot`]: 6 while the pad speaker plays, else 2 as before.
+const ROUTE_REWRITE: usize = 0x4de_69cf;
+const ROUTE_REWRITE_BYTES: [u8; 10] = [0xbf, 0x02, 0x00, 0x00, 0x00, 0xe9, 0xdf, 0xfd, 0xff, 0xff];
+/// Where the rewrite's jump goes on.
+const ROUTE_REWRITE_NEXT: usize = 0x4de_67b8;
+/// After the lookup, the voice path sends route 6 to a branch of its own
+/// (`cmp ebp, 6; je 0x144de6fbc` here) that makes no send unless the voice
+/// has a flag (`+0x5cc` & 0x10), where the PS5 build sends it like any other
+/// route. Route 6 only gets this far while the pad speaker plays (otherwise
+/// the rewrite above has made it 2), so the `je` becomes a 6-byte `nop`.
+const ROUTE6_BRANCH: usize = 0x4de_6bc0;
+const ROUTE6_BRANCH_BYTES: [u8; 6] = [0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00];
+const NOP6: [u8; 6] = [0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00];
+/// The `Pad` group's channels.
+const PAD_CHANNELS: u32 = 2;
 
 /// Samples per channel in a mixer frame.
 const FRAME: usize = 256;
@@ -149,8 +216,21 @@ pub(super) fn take_peaks() -> ([f32; 2], u32) {
     (PEAKS.take(), PEAKS.frames.load(Ordering::Relaxed))
 }
 
-/// Whether channels 1 and 2 (the pad's speaker) play the submix too.
+/// Whether channels 1 and 2 (the pad's speaker) play the `Pad` group.
 static SPEAKER: AtomicBool = AtomicBool::new(true);
+/// Whether the controller's endpoint is playing: route 6 goes to `Pad` only
+/// then.
+static PLAYING: AtomicBool = AtomicBool::new(false);
+/// The `Pad` group we made (0: none yet), its index, and the manager it
+/// belongs to.
+static PAD_GROUP: AtomicUsize = AtomicUsize::new(0);
+static PAD_ID: AtomicU32 = AtomicU32::new(0);
+static PAD_MANAGER: AtomicUsize = AtomicUsize::new(0);
+static PAD_DESCRIBED: AtomicBool = AtomicBool::new(false);
+/// Route 6 lookups sent to `Pad`, for the log.
+static ROUTED: AtomicU32 = AtomicU32::new(0);
+/// The u32 in our page the route rewrite's stub loads (0: not hooked).
+static ROUTE_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// Speaker gain, as f32 bits (linear; 0x3f80_0000 is 1.0).
 static SPK_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
@@ -258,22 +338,48 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
-/// `channels` channels: the actuators on channels 3 and 4 at `gain`, the pad's
-/// speaker on channels 1 and 2 at `speaker` (0 keeps the speaker silent);
-/// every other channel is zero.
-fn interleave(frames: &[[f32; 2]], gain: f32, speaker: f32, channels: usize, out: &mut [f32]) {
+/// The `Pad` group's frames (its one channel on both sides), for the speaker.
+static SPEAKER_RING: Mutex<Option<Ring>> = Mutex::new(None);
+
+fn lock_speaker() -> std::sync::MutexGuard<'static, Option<Ring>> {
+    SPEAKER_RING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear_rings() {
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
+    if let Some(ring) = lock_speaker().as_mut() {
+        ring.clear();
+    }
+}
+
+/// Fills `out`, an interleaved buffer of `channels` channels: `haptics`
+/// (stereo, before gain) on channels 3 and 4 (the actuators) at `gain`,
+/// `speaker` on channels 1 and 2 (the pad's speaker, or a headset plugged
+/// into it) at `speaker_gain`. Frames past the end of either are silence, as
+/// is every other channel.
+fn interleave(
+    haptics: &[[f32; 2]],
+    speaker: &[[f32; 2]],
+    gain: f32,
+    speaker_gain: f32,
+    channels: usize,
+    out: &mut [f32],
+) {
     out.fill(0.0);
     if channels < 4 {
         return;
     }
-    for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
-        if speaker > 0.0 {
-            o[0] = (frame[0] * speaker).clamp(-1.0, 1.0);
-            o[1] = (frame[1] * speaker).clamp(-1.0, 1.0);
+    for (i, o) in out.chunks_exact_mut(channels).enumerate() {
+        if let Some(frame) = speaker.get(i) {
+            o[0] = (frame[0] * speaker_gain).clamp(-1.0, 1.0);
+            o[1] = (frame[1] * speaker_gain).clamp(-1.0, 1.0);
         }
-        o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
-        o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
+        if let Some(frame) = haptics.get(i) {
+            o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
+            o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
+        }
     }
 }
 
@@ -325,26 +431,49 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
             if pad_haptics_group(base) == Some(group) {
-                take(group);
+                take(
+                    group,
+                    &RING_STATE,
+                    Some(&PEAKS),
+                    &DESCRIBED,
+                    "haptics: first PadHaptics frame",
+                );
+            } else if group != 0 && PAD_GROUP.load(Ordering::Relaxed) == group {
+                take(
+                    group,
+                    &SPEAKER_RING,
+                    None,
+                    &PAD_DESCRIBED,
+                    "haptics: first Pad (speaker) frame",
+                );
             }
         }
     }
     let original = TRAMPOLINE.load(Ordering::Relaxed);
     // SAFETY: our trampoline executes the displaced prologue and jumps back.
-    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
+    unsafe {
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group)
+    }
 }
 
-/// Copies the group's frame into the ring (for a DualSense) and notes its
-/// peaks (for a Steam Controller (2026)), as each is on.
+/// Copies the group's frame into `ring` (a one-channel group on both sides)
+/// while a DualSense plays it, and notes its loudest samples in `peaks`, if
+/// given, while a Steam Controller (2026) wants them ([`measure_peaks`]).
 ///
 /// # Safety
-/// `group` is the title's `PadHaptics` group, during its output step.
-unsafe fn take(group: usize) {
+/// `group` is one of the title's groups, during its output step.
+unsafe fn take(
+    group: usize,
+    ring: &Mutex<Option<Ring>>,
+    peaks: Option<&Peaks>,
+    described: &AtomicBool,
+    what: &str,
+) {
     // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
         let buffers = (group + GROUP_BUFFERS) as *const *const f32;
-        if LOG.load(Ordering::Relaxed) && !DESCRIBED.swap(true, Ordering::Relaxed) {
+        if LOG.load(Ordering::Relaxed) && !described.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 group = format_args!("{group:#x}"),
                 channels,
@@ -353,7 +482,7 @@ unsafe fn take(group: usize) {
                     std::ptr::read_volatile((group + GROUP_OUTPUT) as *const usize)
                 ),
                 sends = std::ptr::read_volatile((group + GROUP_SENDS) as *const u32),
-                "haptics: first PadHaptics frame"
+                "{what}"
             );
         }
         if channels == 0 {
@@ -366,14 +495,127 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if MEASURE.load(Ordering::Relaxed) {
-            PEAKS.note(left, right);
+        if let Some(peaks) = peaks
+            && MEASURE.load(Ordering::Relaxed)
+        {
+            peaks.note(left, right);
         }
         if ACTIVE.load(Ordering::Relaxed)
-            && let Some(ring) = lock().as_mut()
+            && let Some(ring) = ring.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         {
             ring.push(left, right);
         }
+    }
+}
+
+/// Where `PadHaptics`'s maker tail-calls `register_group(manager, group)`:
+/// does that, then makes the `Pad` group as the PS5 build does (once per
+/// manager; only when the manager has room for it).
+///
+/// # Safety
+/// Called by the title's audio set-up in place of `register_group`.
+unsafe extern "system" fn after_pad_haptics(manager: usize, group: usize) -> usize {
+    let base = IMAGE.load(Ordering::Relaxed);
+    // SAFETY: the title's function, with the arguments it was going to get.
+    let result = unsafe {
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize, usize) -> usize>(
+            base + REGISTER_GROUP,
+        )(manager, group)
+    };
+    // SAFETY: the title's manager, during its audio set-up.
+    unsafe { make_pad_group(base, manager) };
+    result
+}
+
+/// Makes the `Pad` group and registers it like `PadHaptics`. Stereo, as
+/// `PadHaptics` is, though the PS5's is mono: the Xbox build's mixer may not
+/// feed a mono group, and the pad speaker is mono either way.
+///
+/// # Safety
+/// `manager` is the title's mix group manager, during its audio set-up.
+unsafe fn make_pad_group(base: usize, manager: usize) {
+    if manager == 0 || PAD_MANAGER.swap(manager, Ordering::AcqRel) == manager {
+        return;
+    }
+    // SAFETY: fields of the title's manager.
+    unsafe {
+        let capacity = std::ptr::read_volatile((manager + GROUP_CAPACITY) as *const u32);
+        let count = std::ptr::read_volatile((manager + GROUP_COUNT) as *const u32);
+        let registered = std::ptr::read_volatile((manager + REGISTERED_COUNT) as *const i32);
+        if count >= capacity || !(0..REGISTERED_MAX).contains(&registered) {
+            tracing::warn!(
+                count,
+                capacity,
+                registered,
+                "haptics: no room for the Pad group; the pad speaker's sounds stay on the TV"
+            );
+            return;
+        }
+        let create = std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(usize, *const u8, u32, u8, u8, i32) -> usize,
+        >(base + CREATE_GROUP);
+        let group = create(manager, c"Pad".as_ptr().cast(), PAD_CHANNELS, 1, 0, -1);
+        let groups = std::ptr::read_volatile((manager + GROUPS) as *const usize);
+        if group == 0
+            || groups == 0
+            || group < groups
+            || !(group - groups).is_multiple_of(GROUP_SIZE)
+        {
+            tracing::warn!("haptics: the title did not make the Pad group");
+            return;
+        }
+        let register = std::mem::transmute::<usize, unsafe extern "system" fn(usize, usize) -> usize>(
+            base + REGISTER_GROUP,
+        );
+        register(manager, group);
+        let id = ((group - groups) / GROUP_SIZE) as u32;
+        PAD_ID.store(id, Ordering::Relaxed);
+        PAD_GROUP.store(group, Ordering::Release);
+        refresh_route_six();
+        tracing::info!(
+            id,
+            group = format_args!("{group:#x}"),
+            "haptics: made the Pad group (route 6, the pad speaker's sounds)"
+        );
+    }
+}
+
+/// Whether the pad speaker plays the `Pad` group now.
+fn speaker_live() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+        && PLAYING.load(Ordering::Relaxed)
+        && SPEAKER.load(Ordering::Relaxed)
+        && PAD_GROUP.load(Ordering::Acquire) != 0
+}
+
+/// The route the voice path keeps for route 6: 6 while the pad speaker
+/// plays, else 2, the Xbox build's own rewrite.
+fn route_six() -> u32 {
+    if speaker_live() { 6 } else { 2 }
+}
+
+/// Puts [`route_six`] where the rewrite's stub reads it. Called whenever
+/// what it depends on may have changed.
+fn refresh_route_six() {
+    let slot = ROUTE_SLOT.load(Ordering::Acquire);
+    if slot != 0 {
+        // SAFETY: an aligned u32 in our own page, alive for the process; the
+        // title's mixer only reads it.
+        unsafe { (*(slot as *const AtomicU32)).store(route_six(), Ordering::Relaxed) };
+    }
+}
+
+/// Route 6 of the title's route switch, in place of its `return 0`: the
+/// `Pad` group while the controller plays it, else 0 as before. Reached by
+/// the switch's `jmp` with the caller's return address on the stack, so it
+/// returns to the caller as the switch would.
+extern "system" fn speaker_route(_engine: usize, _route: u32, _flag: u32) -> i32 {
+    if speaker_live() {
+        ROUTED.fetch_add(1, Ordering::Relaxed);
+        PAD_ID.load(Ordering::Relaxed) as i32
+    } else {
+        0
     }
 }
 
@@ -386,6 +628,7 @@ fn start_player() {
         return;
     }
     *lock() = Some(Ring::new(RING));
+    *lock_speaker() = Some(Ring::new(RING));
     ACTIVE.store(true, Ordering::Release);
     if let Err(e) = std::thread::Builder::new()
         .name("larp-haptics".into())
@@ -403,7 +646,7 @@ fn start_player() {
         ),
         speaker = SPEAKER.load(Ordering::Relaxed),
         log = LOG.load(Ordering::Relaxed),
-        "haptics: the PadHaptics submix goes to the DualSense's actuators and speaker (LARP_DS_HAPTICS, LARP_DS_SPEAKER, LARP_HAPTICS_GAIN_DB, LARP_DS_SPEAKER_GAIN_DB, LARP_HAPTICS_LOG)"
+        "haptics: PadHaptics goes to the DualSense's actuators, the Pad group (route 6) to its speaker (LARP_DS_HAPTICS, LARP_DS_SPEAKER, LARP_HAPTICS_GAIN_DB, LARP_DS_SPEAKER_GAIN_DB, LARP_HAPTICS_LOG)"
     );
 }
 
@@ -480,9 +723,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
         HapticsSetting::Off => {
             LIVE_DISABLED.store(true, Ordering::Release);
             ACTIVE.store(false, Ordering::Release);
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
-            }
+            clear_rings();
         }
         HapticsSetting::ForceOn => {
             LIVE_DISABLED.store(false, Ordering::Release);
@@ -502,12 +743,11 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
                 }
             } else {
                 ACTIVE.store(false, Ordering::Release);
-                if let Some(ring) = lock().as_mut() {
-                    ring.clear();
-                }
+                clear_rings();
             }
         }
     }
+    refresh_route_six();
     true
 }
 
@@ -518,9 +758,8 @@ pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
     MEASURE.store(false, Ordering::Release);
-    if let Some(ring) = lock().as_mut() {
-        ring.clear();
-    }
+    refresh_route_six();
+    clear_rings();
     wake_player();
 }
 
@@ -559,7 +798,10 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         }
         HapticsSetting::Auto | HapticsSetting::ForceOn => {}
     }
-    LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
+    LOG.store(
+        super::playstation::env_flag("LARP_HAPTICS_LOG"),
+        Ordering::Relaxed,
+    );
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
         return;
     }
@@ -626,6 +868,12 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
+    // SAFETY: as above: the mapped image, before the title runs.
+    if !unsafe { hook_pad_speaker(base, size) } {
+        tracing::warn!(
+            "haptics: the pad speaker is not hooked (another build?); its sounds stay on the TV"
+        );
+    }
     HOOKED.store(true, Ordering::Release);
     if setting == HapticsSetting::ForceOn || super::playstation::present() {
         start_player();
@@ -637,10 +885,166 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     }
 }
 
+/// A page of ours within a rel32 reach of the image (below it), for code the
+/// image jumps to with 32-bit displacements.
+///
+/// # Safety
+/// `base` is the mapped image's base.
+#[cfg(windows)]
+unsafe fn alloc_near(base: usize) -> *mut u8 {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+    };
+    const GRANULE: usize = 0x1_0000;
+    const REACH: usize = 0x6000_0000;
+    let mut at = (base & !(GRANULE - 1)).saturating_sub(GRANULE);
+    let lowest = base.saturating_sub(REACH).max(GRANULE);
+    while at >= lowest {
+        // SAFETY: asks for a fresh page at a free address; fails when taken.
+        let page = unsafe {
+            VirtualAlloc(
+                at as *const _,
+                0x1000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        if !page.is_null() {
+            return page.cast();
+        }
+        at -= GRANULE;
+    }
+    std::ptr::null_mut()
+}
+
+/// Writes `bytes` over the image's (code or read-only data) at `at`.
+///
+/// # Safety
+/// `at..at + bytes.len()` is inside the mapped image and nothing runs it yet.
+#[cfg(windows)]
+unsafe fn write_image(at: usize, bytes: &[u8]) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    // SAFETY: per the contract; protection put back after the write.
+    unsafe {
+        if VirtualProtect(
+            at as *const _,
+            bytes.len(),
+            PAGE_EXECUTE_READWRITE,
+            &mut old,
+        ) == 0
+        {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        VirtualProtect(at as *const _, bytes.len(), old, &mut old);
+    }
+    true
+}
+
+/// Sends route 6 to the `Pad` group (see the module header): points
+/// `PadHaptics`'s tail call at [`after_pad_haptics`] and route 6's jump table
+/// entry at [`speaker_route`], through jumps in a page near the image. Every
+/// site is checked first; nothing is written unless all match.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
+#[cfg(windows)]
+unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
+    let entry = |route: usize| ROUTE_TABLE + (route - ROUTE_FIRST) * 4;
+    let in_image = |at: usize, len: usize| at + len <= size;
+    if !in_image(PAD_HAPTICS_TAIL, 5)
+        || !in_image(ROUTE_REWRITE, ROUTE_REWRITE_BYTES.len())
+        || !in_image(ROUTE6_BRANCH, ROUTE6_BRANCH_BYTES.len())
+        || !in_image(REGISTER_GROUP, REGISTER_GROUP_PROLOGUE.len())
+        || !in_image(CREATE_GROUP, CREATE_GROUP_PROLOGUE.len())
+        || !in_image(entry(ROUTE_HAPTICS), 4)
+    {
+        return false;
+    }
+    // SAFETY: inside the mapped image (checked above).
+    let bytes = |at: usize, len: usize| unsafe {
+        std::slice::from_raw_parts((base + at) as *const u8, len)
+    };
+    // SAFETY: as above.
+    let table =
+        |route: usize| unsafe { std::ptr::read_unaligned((base + entry(route)) as *const i32) };
+    let points_at = |route: usize, target: usize| {
+        (ROUTE_TABLE as i64 + i64::from(table(route))) == target as i64
+    };
+    if bytes(PAD_HAPTICS_TAIL, 5) != PAD_HAPTICS_TAIL_BYTES
+        || bytes(ROUTE_REWRITE, ROUTE_REWRITE_BYTES.len()) != ROUTE_REWRITE_BYTES
+        || bytes(ROUTE6_BRANCH, ROUTE6_BRANCH_BYTES.len()) != ROUTE6_BRANCH_BYTES
+        || bytes(REGISTER_GROUP, REGISTER_GROUP_PROLOGUE.len()) != REGISTER_GROUP_PROLOGUE
+        || bytes(CREATE_GROUP, CREATE_GROUP_PROLOGUE.len()) != CREATE_GROUP_PROLOGUE
+        || !points_at(ROUTE_SPEAKER, ROUTE_NONE_TARGET)
+        || !points_at(ROUTE_HAPTICS, ROUTE_HAPTICS_TARGET)
+    {
+        return false;
+    }
+    // SAFETY: the image's base.
+    let page = unsafe { alloc_near(base) };
+    if page.is_null() {
+        return false;
+    }
+    let page = page as usize;
+    // Two absolute jumps (`jmp [rip+0]; dq target`), 16 bytes apart; then
+    // the rewrite's stub (`mov edi, [rip+disp]; jmp [rip+0]; dq next`) and
+    // the u32 it loads.
+    let tail_stub = page;
+    let route_stub = page + 16;
+    let rewrite_stub = page + 32;
+    let slot = page + 64;
+    let jump = |to: usize| -> [u8; 14] {
+        let mut j = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        j[6..].copy_from_slice(&(to as u64).to_le_bytes());
+        j
+    };
+    let rel = |from: usize, to: usize| i32::try_from(to as i64 - from as i64).ok();
+    let (Some(tail_rel), Some(route_rel), Some(rewrite_rel), Some(slot_rel)) = (
+        rel(base + PAD_HAPTICS_TAIL + 5, tail_stub),
+        rel(base + ROUTE_TABLE, route_stub),
+        rel(base + ROUTE_REWRITE + 5, rewrite_stub),
+        rel(rewrite_stub + 6, slot),
+    ) else {
+        return false;
+    };
+    // SAFETY: our page, sized for both jumps.
+    unsafe {
+        let after =
+            jump(after_pad_haptics as unsafe extern "system" fn(usize, usize) -> usize as usize);
+        std::ptr::copy_nonoverlapping(after.as_ptr(), tail_stub as *mut u8, after.len());
+        let route = jump(speaker_route as extern "system" fn(usize, u32, u32) -> i32 as usize);
+        std::ptr::copy_nonoverlapping(route.as_ptr(), route_stub as *mut u8, route.len());
+        let mut load = [0x8b, 0x3d, 0, 0, 0, 0];
+        load[2..].copy_from_slice(&slot_rel.to_le_bytes());
+        std::ptr::copy_nonoverlapping(load.as_ptr(), rewrite_stub as *mut u8, load.len());
+        let on = jump(base + ROUTE_REWRITE_NEXT);
+        std::ptr::copy_nonoverlapping(on.as_ptr(), (rewrite_stub + 6) as *mut u8, on.len());
+        (*(slot as *const AtomicU32)).store(2, Ordering::Relaxed);
+    }
+    ROUTE_SLOT.store(slot, Ordering::Release);
+    let mut tail = [0xe9, 0, 0, 0, 0];
+    tail[1..].copy_from_slice(&tail_rel.to_le_bytes());
+    // SAFETY: sites checked above, in the mapped image, before the title runs.
+    let mut rewrite = [0xe9, 0, 0, 0, 0];
+    rewrite[1..].copy_from_slice(&rewrite_rel.to_le_bytes());
+    // SAFETY: as above.
+    unsafe {
+        write_image(base + PAD_HAPTICS_TAIL, &tail)
+            && write_image(base + entry(ROUTE_SPEAKER), &route_rel.to_le_bytes())
+            && write_image(base + ROUTE6_BRANCH, &NOP6)
+            && write_image(base + ROUTE_REWRITE, &rewrite)
+    }
+}
+
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, SPEAKER, SPK_GAIN, STOPPING, interleave, lock};
+    use super::{
+        BACKLOG, GAIN, LOG, PLAYING, RATE, ROUTED, SPEAKER, SPK_GAIN, STOPPING, clear_rings,
+        interleave, lock, lock_speaker,
+    };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -700,9 +1104,7 @@ mod player {
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
-            }
+            clear_rings();
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
@@ -718,7 +1120,10 @@ mod player {
     /// Picks the first matching DualSense candidate whose probed channel count
     /// is 4, skipping non-DualSense endpoints and any candidate whose probe
     /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
-    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    pub(super) fn select_endpoint<D, E, I, F>(
+        candidates: I,
+        mut probe_channels: F,
+    ) -> Option<(D, String)>
     where
         I: IntoIterator<Item = (D, String)>,
         F: FnMut(&D, &str) -> Result<u16, E>,
@@ -731,7 +1136,11 @@ mod player {
             match probe_channels(&device, &name) {
                 Ok(4) => return Some((device, name)),
                 Ok(channels) => {
-                    tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
+                    tracing::debug!(
+                        name,
+                        channels,
+                        "haptics: skipping non-4-channel controller endpoint"
+                    );
                 }
                 Err(error) => {
                     tracing::debug!(name, %error, "haptics: skipping unavailable controller endpoint");
@@ -790,7 +1199,10 @@ mod player {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             if format.is_null() {
-                tracing::warn!(name, "haptics: controller returned null mix format; retrying");
+                tracing::warn!(
+                    name,
+                    "haptics: controller returned null mix format; retrying"
+                );
                 return Ok(());
             }
             let f = *format;
@@ -827,6 +1239,17 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            /// Route 6 goes back to the TV when playback ends, however it ends.
+            struct Playing;
+            impl Drop for Playing {
+                fn drop(&mut self) {
+                    PLAYING.store(false, Ordering::Release);
+                    super::refresh_route_six();
+                }
+            }
+            PLAYING.store(true, Ordering::Release);
+            super::refresh_route_six();
+            let _playing = Playing;
             tracing::info!(
                 name,
                 channels,
@@ -834,10 +1257,11 @@ mod player {
                 bits,
                 buffer = size,
                 speaker = SPEAKER.load(Ordering::Relaxed),
-                "haptics: playing on the controller's channels 3 and 4 (speaker: 1 and 2)"
+                "haptics: playing on the controller: PadHaptics on channels 3 and 4, the Pad group (speaker) on 1 and 2"
             );
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
+            let mut spoken = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
@@ -855,6 +1279,8 @@ mod player {
             let mut quiet = 0u32;
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
+                // Live toggles (F10) change who gets route 6.
+                super::refresh_route_six();
                 if STOPPING.load(Ordering::Acquire) {
                     break;
                 }
@@ -863,25 +1289,32 @@ mod player {
                     continue;
                 }
                 let want = (target - padding) as usize;
-                let (got, stats) = {
-                    let mut guard = lock();
-                    let Some(ring) = guard.as_mut() else {
-                        return Ok(());
-                    };
+                let reset =
+                    LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
+                // Each ring on its own: a group the title skips (nothing to
+                // play) leaves its ring empty, and its channels play silence.
+                let take = |ring: &mut Option<super::Ring>, out: &mut [[f32; 2]]| {
+                    let ring = ring.as_mut()?;
                     ring.trim(BACKLOG);
-                    let got = ring.pop_into(&mut frames[..want]);
+                    let got = ring.pop_into(out);
                     let stats = (ring.frames, ring.dropped, ring.peak);
-                    if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+                    if reset {
                         ring.frames = 0;
                         ring.dropped = 0;
                         ring.peak = 0.0;
                     }
-                    (got, stats)
+                    Some((got, stats))
                 };
+                let Some((got_haptics, stats)) = take(&mut lock(), &mut frames[..want]) else {
+                    return Ok(());
+                };
+                let (got_speaker, speaker_stats) =
+                    take(&mut lock_speaker(), &mut spoken[..want]).unwrap_or((0, (0, 0, 0.0)));
+                let got = got_haptics.max(got_speaker);
                 if LOG.load(Ordering::Relaxed) {
-                    if got > 0 {
+                    if got_speaker > 0 {
                         let mut peak = 0f32;
-                        for &[l, r] in &frames[..got] {
+                        for &[l, r] in &spoken[..got_speaker] {
                             peak = peak.max(l.abs()).max(r.abs());
                         }
                         win_peak = win_peak.max(peak);
@@ -895,16 +1328,16 @@ mod player {
                             if !event {
                                 event = true;
                                 event_since = Instant::now();
-                                tracing::info!(peak_db, "haptics: event started");
+                                tracing::info!(peak_db, "haptics: pad speaker sound started");
                             }
                             quiet = 0;
-                            tracing::info!(peak_db, window_s = secs, "haptics: event level");
+                            tracing::info!(peak_db, window_s = secs, "haptics: pad speaker level");
                         } else if event {
                             quiet += 1;
                             if quiet >= 2 {
                                 tracing::info!(
                                     duration_s = event_since.elapsed().as_secs_f32(),
-                                    "haptics: event ended"
+                                    "haptics: pad speaker sound ended"
                                 );
                                 event = false;
                                 quiet = 0;
@@ -923,7 +1356,14 @@ mod player {
                         0.0
                     };
                     let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, speaker, channels, out);
+                    interleave(
+                        &frames[..got_haptics],
+                        &spoken[..got_speaker],
+                        gain,
+                        speaker,
+                        channels,
+                        out,
+                    );
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -943,6 +1383,9 @@ mod player {
                         mixer_frames_per_s = stats.0 as f32 / secs,
                         dropped = stats.1,
                         peak_db = 20.0 * stats.2.max(1e-9).log10(),
+                        speaker_frames_per_s = speaker_stats.0 as f32 / secs,
+                        speaker_peak_db = 20.0 * speaker_stats.2.max(1e-9).log10(),
+                        route6_lookups = ROUTED.swap(0, Ordering::Relaxed),
                         played_per_s = played as f32 / secs,
                         starved,
                         "haptics: levels"
@@ -1014,23 +1457,93 @@ mod tests {
     #[test]
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
-        interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 0.0, 4, &mut out);
+        interleave(&[[0.1, -0.2], [0.5, 0.9]], &[], 2.0, 1.0, 4, &mut out);
         assert_eq!(out, [0.0, 0.0, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0]);
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
-        interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 0.0, 2, &mut out);
+        interleave(
+            &[[0.1, 0.2], [0.3, 0.4]],
+            &[[0.1, 0.2]],
+            1.0,
+            1.0,
+            2,
+            &mut out,
+        );
         assert_eq!(out, [0.0; 4]);
     }
 
     #[test]
-    fn speaker_takes_channels_1_and_2() {
+    fn speaker_plays_its_own_group_on_channels_1_and_2() {
+        // The speaker's frames, not the haptics', go to channels 1 and 2.
         let mut out = [9.0f32; 8];
-        interleave(&[[0.1, -0.2], [0.5, 0.9]], 1.0, 2.0, 4, &mut out);
-        assert_eq!(out, [0.2, -0.4, 0.1, -0.2, 1.0, 1.0, 0.5, 0.9]);
+        interleave(
+            &[[0.1, -0.2], [0.5, 0.9]],
+            &[[0.25, 0.25]],
+            1.0,
+            2.0,
+            4,
+            &mut out,
+        );
+        assert_eq!(out, [0.5, 0.5, 0.1, -0.2, 0.0, 0.0, 0.5, 0.9]);
+        // Speaker only: the actuators stay still.
+        let mut out = [9.0f32; 8];
+        interleave(&[], &[[0.3, 0.3], [-0.6, -0.6]], 8.0, 1.0, 4, &mut out);
+        assert_eq!(out, [0.3, 0.3, 0.0, 0.0, -0.6, -0.6, 0.0, 0.0]);
         // A zero speaker gain keeps the speaker silent.
-        let mut out = [9.0f32; 8];
-        interleave(&[[0.1, -0.2]], 1.0, 0.0, 4, &mut out);
-        assert_eq!(out, [0.0, 0.0, 0.1, -0.2, 0.0, 0.0, 0.0, 0.0]);
+        let mut out = [9.0f32; 4];
+        interleave(&[], &[[0.3, 0.3]], 1.0, 0.0, 4, &mut out);
+        assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn route_table_entries_are_the_build_s() {
+        // Route 6's entry is the fifth (the table starts at route 2), route
+        // 7's the sixth; the register list holds 18 groups.
+        assert_eq!(ROUTE_TABLE + (ROUTE_SPEAKER - ROUTE_FIRST) * 4, 0x674_f480);
+        assert_eq!(ROUTE_TABLE + (ROUTE_HAPTICS - ROUTE_FIRST) * 4, 0x674_f484);
+        assert_eq!(REGISTERED_MAX, 18);
+        // The tail call's rel32 lands on register_group.
+        let rel = i32::from_le_bytes(PAD_HAPTICS_TAIL_BYTES[1..].try_into().unwrap());
+        assert_eq!(
+            (PAD_HAPTICS_TAIL as i64 + 5 + i64::from(rel)) as usize,
+            REGISTER_GROUP
+        );
+        // The rewrite's jump (after `mov edi, 2`) goes on to the lookup.
+        let rel = i32::from_le_bytes(ROUTE_REWRITE_BYTES[6..].try_into().unwrap());
+        assert_eq!(
+            (ROUTE_REWRITE as i64 + 10 + i64::from(rel)) as usize,
+            ROUTE_REWRITE_NEXT
+        );
+        // The route 6 branch is a `je` (rel32) to its own block, 0x144de6fbc.
+        let rel = i32::from_le_bytes(ROUTE6_BRANCH_BYTES[2..].try_into().unwrap());
+        assert_eq!(
+            (ROUTE6_BRANCH as i64 + 6 + i64::from(rel)) as usize,
+            0x4de_6fbc
+        );
+        assert_eq!(NOP6.len(), ROUTE6_BRANCH_BYTES.len());
+    }
+
+    #[test]
+    fn route_six_stays_on_the_tv_unless_the_speaker_plays() {
+        PAD_GROUP.store(0, Ordering::Release);
+        PLAYING.store(true, Ordering::Release);
+        ACTIVE.store(true, Ordering::Release);
+        assert_eq!(speaker_route(0, 6, 0), 0, "no Pad group yet");
+        PAD_GROUP.store(0x1000, Ordering::Release);
+        PAD_ID.store(23, Ordering::Relaxed);
+        assert_eq!(speaker_route(0, 6, 0), 23);
+        assert_eq!(route_six(), 6, "the voice path keeps route 6");
+        PLAYING.store(false, Ordering::Release);
+        assert_eq!(speaker_route(0, 6, 0), 0, "no endpoint playing");
+        assert_eq!(route_six(), 2, "the Xbox build's own rewrite");
+        PLAYING.store(true, Ordering::Release);
+        SPEAKER.store(false, Ordering::Relaxed);
+        assert_eq!(speaker_route(0, 6, 0), 0, "LARP_DS_SPEAKER=0");
+        SPEAKER.store(true, Ordering::Relaxed);
+        ACTIVE.store(false, Ordering::Release);
+        assert_eq!(speaker_route(0, 6, 0), 0, "haptics off");
+        PAD_GROUP.store(0, Ordering::Release);
+        PLAYING.store(false, Ordering::Release);
     }
 
     #[cfg(windows)]
@@ -1105,7 +1618,10 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("FALSE")), HapticsSetting::Off);
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
-        assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
+        assert_eq!(
+            parse_haptics_setting(Some(" true ")),
+            HapticsSetting::ForceOn
+        );
     }
 
     #[test]
