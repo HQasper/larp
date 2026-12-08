@@ -170,6 +170,9 @@ pub(super) struct HapticStats {
     apart: u32,
     /// Trigger clicks begun.
     clicks: u32,
+    /// Phone sounds that ended, and the longest of them (seconds).
+    phone: u32,
+    longest_phone: f32,
 }
 
 impl HapticStats {
@@ -206,11 +209,17 @@ impl HapticStats {
         self.clicks += clicks;
     }
 
+    /// A phone sound that played `seconds` and ended.
+    pub(super) fn note_phone(&mut self, seconds: f32) {
+        self.phone += 1;
+        self.longest_phone = self.longest_phone.max(seconds);
+    }
+
     /// What was noted, said in a line, and a fresh start; none when nothing
     /// sounded or rumbled.
     pub(super) fn take(&mut self) -> Option<String> {
         let seen = std::mem::take(self);
-        if seen.sounding == 0 && seen.rumbling == 0 && seen.clicks == 0 {
+        if seen.sounding == 0 && seen.rumbling == 0 && seen.clicks == 0 && seen.phone == 0 {
             return None;
         }
         let percent = |part: u32, of: u32| {
@@ -223,7 +232,7 @@ impl HapticStats {
             "{} readings with sound, one side at least twice the other in {:.0} % of them; \
              left mean {:.3} max {:.3}, right mean {:.3} max {:.3}; \
              {} readings with the grips rumbling, one grip a quarter of full above the other in {:.0} % of them; \
-             {} trigger clicks",
+             {} trigger clicks; {} phone sounds, the longest {:.1} s",
             seen.sounding,
             percent(seen.one_sided, seen.sounding),
             mean(0),
@@ -233,6 +242,8 @@ impl HapticStats {
             seen.rumbling,
             percent(seen.apart, seen.rumbling),
             seen.clicks,
+            seen.phone,
+            seen.longest_phone,
         ))
     }
 }
@@ -291,6 +302,9 @@ pub(super) struct Config {
     /// right there, so a steady pull holds a steady pace (0 to 0.15 of the
     /// pull; 0 off).
     pub trigger_hold: f32,
+    /// The grips' buzz while the phone rings (the sounds the PS5 build plays
+    /// on a DualSense's speaker), times its usual (0 to 2; 0 off).
+    pub phone_buzz: f32,
     pub reader: Reader,
 }
 
@@ -406,6 +420,7 @@ impl Default for Config {
             haptics_width: 2.0,
             trigger_feel: 1.0,
             trigger_hold: 0.05,
+            phone_buzz: 1.0,
             reader: Reader::Larp,
         }
     }
@@ -478,6 +493,7 @@ impl Config {
         take("steam_haptics_width", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_width));
         take("steam_trigger_feel", &mut |v| number(v, 0.0..=2.0, &mut config.trigger_feel));
         take("steam_trigger_hold", &mut |v| number(v, 0.0..=0.15, &mut config.trigger_hold));
+        take("steam_phone_buzz", &mut |v| number(v, 0.0..=2.0, &mut config.phone_buzz));
         take("steam_rumble_source", &mut |v| {
             config.rumble_source = match v.trim().to_ascii_lowercase().as_str() {
                 "game" | "rumble" => RumbleSource::Game,
@@ -583,13 +599,16 @@ impl Config {
 
     /// The grips' speeds: the title's rumble and, when `sounds` (the haptic
     /// sounds can be heard), its haptic sounds ([`Self::grip_rumble`]), and
-    /// in each grip the stronger of that and its trigger's feel `triggers`
-    /// ([`TriggerFeel`], 0 to 1) at `trigger_feel` and `rumble_strength`.
+    /// in each grip the strongest of that, its trigger's feel `triggers`
+    /// ([`TriggerFeel`], 0 to 1) at `trigger_feel`, and the phone's buzz
+    /// `phone` ([`PhoneBuzz`], 0 to 1) at `phone_buzz`, each at
+    /// `rumble_strength`.
     pub(super) fn grips(
         &self,
         game: (u16, u16),
         haptic: [f32; 2],
         triggers: [f32; 2],
+        phone: f32,
         sounds: bool,
     ) -> (u16, u16) {
         let rumble = if sounds {
@@ -597,16 +616,19 @@ impl Config {
         } else {
             self.game_rumble(game.0, game.1)
         };
-        let feel = self.trigger_feel.clamp(0.0, 2.0) * self.rumble_strength.clamp(0.0, 2.0);
+        let strength = self.rumble_strength.clamp(0.0, 2.0);
         let full = f32::from(u16::MAX);
-        let speed = |t: f32| {
+        let speed = |t: f32, times: f32| {
             if t.is_finite() {
-                ((t.clamp(0.0, 1.0) * feel).min(1.0) * full).round() as u16
+                ((t.clamp(0.0, 1.0) * times * strength).min(1.0) * full).round() as u16
             } else {
                 0
             }
         };
-        let (left, right) = self.balance((speed(triggers[0]), speed(triggers[1])));
+        let feel = self.trigger_feel.clamp(0.0, 2.0);
+        let buzz = speed(phone, self.phone_buzz.clamp(0.0, 2.0));
+        let (left, right) =
+            self.balance((speed(triggers[0], feel).max(buzz), speed(triggers[1], feel).max(buzz)));
         (rumble.0.max(left), rumble.1.max(right))
     }
 
@@ -849,6 +871,73 @@ const TRIGGER_BUZZ: f32 = 0.5;
 /// The title's trigger motor levels (Xbox impulse triggers) in the grips.
 const TRIGGER_MOTOR: f32 = 0.7;
 
+/// A phone sound counts as still playing this long after it was last seen.
+const PHONE_HOLD: f32 = 0.15;
+/// A phone sound plays this long before the grips buzz: the phone's short
+/// clicks and beeps do not.
+pub(super) const PHONE_START: f32 = 0.3;
+/// The buzz while a phone sound plays: on this long, then off this long.
+const BUZZ_ON: f32 = 0.6;
+const BUZZ_OFF: f32 = 0.4;
+/// The buzz's speed (0 to 1), before the strengths.
+const BUZZ_SPEED: f32 = 0.6;
+/// No buzz once a phone sound has played this long: a ring goes to the
+/// voicemail before, and a call's voices may take the same route.
+const PHONE_LONGEST: f32 = 20.0;
+
+/// The grips' buzz while the phone rings: the title's sounds for the pad
+/// speaker (route 6), which a Steam Controller (2026) has none of, felt as a
+/// phone on vibrate, the sound staying on the TV.
+#[derive(Debug, Default)]
+pub(super) struct PhoneBuzz {
+    /// Seconds since the phone sound began (0 while there is none).
+    clock: f32,
+    /// When the current phone sound began and was last seen.
+    playing: Option<(f32, f32)>,
+}
+
+impl PhoneBuzz {
+    /// Takes whether a phone sound played since the last read, `dt` seconds
+    /// ago, and gives the buzz's speed (0 to 1, before the strengths) and,
+    /// when a phone sound ended, how long it played.
+    pub(super) fn update(&mut self, seen: bool, dt: f32) -> (f32, Option<f32>) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.clock += dt;
+        let mut ended = None;
+        self.playing = match (self.playing, seen) {
+            (None, false) => {
+                self.clock = 0.0;
+                None
+            }
+            (None, true) => {
+                self.clock = 0.0;
+                Some((0.0, 0.0))
+            }
+            (Some((began, _)), true) => Some((began, self.clock)),
+            (Some((began, last)), false) if self.clock - last > PHONE_HOLD => {
+                ended = Some(last - began);
+                None
+            }
+            (playing, false) => playing,
+        };
+        let speed = match self.playing {
+            // Up to when it was last seen: a beep ended does not grow into a
+            // ring while it is held.
+            Some((began, last)) => {
+                let length = last - began;
+                let phase = (length - PHONE_START).rem_euclid(BUZZ_ON + BUZZ_OFF);
+                if (PHONE_START..PHONE_LONGEST).contains(&length) && phase < BUZZ_ON {
+                    BUZZ_SPEED
+                } else {
+                    0.0
+                }
+            }
+            None => 0.0,
+        };
+        (speed, ended)
+    }
+}
+
 /// The zone (0 to 9) of a trigger pulled `pull` (0 to 1), as the effects
 /// count their positions.
 fn zone(pull: f32) -> usize {
@@ -1013,6 +1102,7 @@ mod tests {
         assert_eq!(config.rumble_source, RumbleSource::Both);
         assert_eq!(config.rumble_balance, -0.1, "the left grip a little stronger");
         assert_eq!((config.trigger_feel, config.trigger_hold), (1.0, 0.05));
+        assert_eq!(config.phone_buzz, 1.0, "the phone buzzes the grips");
         assert!(config.wants_triggers());
         assert!(config.turns_camera());
     }
@@ -1041,6 +1131,7 @@ mod tests {
             ("steam_haptics_width", "3"),
             ("steam_trigger_feel", "0.5"),
             ("steam_trigger_hold", "0.2"),
+            ("steam_phone_buzz", "1.5"),
         ]));
         assert_eq!(config.grips[0], Binding::buttons(X));
         assert!(config.grips[1].right_trigger);
@@ -1063,6 +1154,7 @@ mod tests {
         assert_eq!(config.haptics_width, 3.0);
         assert_eq!(config.trigger_feel, 0.5);
         assert_eq!(config.trigger_hold, 0.05, "out of range keeps the default");
+        assert_eq!(config.phone_buzz, 1.5);
         assert_eq!(
             refused,
             [
@@ -1485,7 +1577,7 @@ mod tests {
         assert!(
             line.ends_with(
                 "2 readings with the grips rumbling, one grip a quarter of full above the other in 50 % of them; \
-                 0 trigger clicks"
+                 0 trigger clicks; 0 phone sounds, the longest 0.0 s"
             ),
             "{line}"
         );
@@ -1493,7 +1585,11 @@ mod tests {
         stats.note_clicks(2);
         stats.note_clicks(1);
         let line = stats.take().expect("the triggers clicked");
-        assert!(line.ends_with("; 3 trigger clicks"), "{line}");
+        assert!(line.ends_with("; 3 trigger clicks; 0 phone sounds, the longest 0.0 s"), "{line}");
+        stats.note_phone(0.2);
+        stats.note_phone(4.25);
+        let line = stats.take().expect("the phone rang");
+        assert!(line.ends_with("; 2 phone sounds, the longest 4.2 s"), "{line}");
     }
 
     #[test]
@@ -1723,25 +1819,73 @@ mod tests {
             rumble_balance: 0.0,
             ..Config::default()
         };
-        assert_eq!(config.grips((0, 0), [0.0; 2], [0.5, 0.0], false), (32_768, 0));
+        assert_eq!(config.grips((0, 0), [0.0; 2], [0.5, 0.0], 0.0, false), (32_768, 0));
         let game = config.game_rumble(10_000, 20_000);
         assert_eq!(
-            config.grips((10_000, 20_000), [0.0; 2], [0.5, 0.25], false),
+            config.grips((10_000, 20_000), [0.0; 2], [0.5, 0.25], 0.0, false),
             (game.0.max(32_768), game.1.max(16_384))
         );
         let sounds = config.grip_rumble((0, 0), [0.5, 0.0]);
         assert_eq!(
-            config.grips((0, 0), [0.5, 0.0], [0.0, 0.25], true),
+            config.grips((0, 0), [0.5, 0.0], [0.0, 0.25], 0.0, true),
             (sounds.0, sounds.1.max(16_384))
         );
         let strong = Config { trigger_feel: 2.0, ..config };
-        assert_eq!(strong.grips((0, 0), [0.0; 2], [0.75, 0.25], false), (u16::MAX, 32_768));
+        assert_eq!(strong.grips((0, 0), [0.0; 2], [0.75, 0.25], 0.0, false), (u16::MAX, 32_768));
         let off = Config { trigger_feel: 0.0, ..config };
-        assert_eq!(off.grips((0, 0), [0.0; 2], [1.0, 1.0], false), (0, 0));
+        assert_eq!(off.grips((0, 0), [0.0; 2], [1.0, 1.0], 0.0, false), (0, 0));
         let leaning = Config { rumble_balance: -0.2, ..config };
-        let (left, right) = leaning.grips((0, 0), [0.0; 2], [0.5, 0.5], false);
+        let (left, right) = leaning.grips((0, 0), [0.0; 2], [0.5, 0.5], 0.0, false);
         assert!(left > right, "balanced as the rest of the rumble: {left} {right}");
         let neither = Config { trigger_feel: 0.0, trigger_hold: 0.0, ..config };
         assert!(!neither.wants_triggers());
+        assert_eq!(config.grips((0, 0), [0.0; 2], [0.25, 0.0], 0.5, false), (32_768, 32_768));
+        let loud = Config { phone_buzz: 2.0, ..config };
+        assert_eq!(loud.grips((0, 0), [0.0; 2], [0.0; 2], 0.75, false), (u16::MAX, u16::MAX));
+        let quiet = Config { phone_buzz: 0.0, ..config };
+        assert_eq!(quiet.grips((0, 0), [0.0; 2], [0.0; 2], 1.0, false), (0, 0));
+    }
+
+    /// The buzz and the ended sound's length after `reads` reads `dt` apart,
+    /// a phone sound seen in each as `seen` says.
+    fn ring(buzz: &mut PhoneBuzz, reads: usize, dt: f32, seen: bool) -> Vec<(f32, Option<f32>)> {
+        (0..reads).map(|_| buzz.update(seen, dt)).collect()
+    }
+
+    #[test]
+    fn the_grips_buzz_on_and_off_while_the_phone_rings() {
+        let mut buzz = PhoneBuzz::default();
+        assert_eq!(buzz.update(false, 0.01), (0.0, None), "quiet");
+        let start = ring(&mut buzz, 29, 0.01, true);
+        assert!(start.iter().all(|&(speed, _)| speed == 0.0), "not in its first 0.3 s");
+        let on = ring(&mut buzz, 60, 0.01, true);
+        assert!(on[2..58].iter().all(|&(speed, _)| speed == BUZZ_SPEED), "then on 0.6 s");
+        let off = ring(&mut buzz, 40, 0.01, true);
+        assert!(off[2..38].iter().all(|&(speed, _)| speed == 0.0), "off 0.4 s");
+        let again = ring(&mut buzz, 10, 0.01, true);
+        assert!(again[2..].iter().all(|&(speed, _)| speed == BUZZ_SPEED), "and on again");
+        // Unseen for less than the hold: it still plays.
+        assert_eq!(ring(&mut buzz, 10, 0.01, false).last().unwrap().1, None);
+        assert_eq!(buzz.update(true, 0.01).1, None);
+        // Unseen for longer: it ended, after about 1.5 s.
+        let quiet = ring(&mut buzz, 20, 0.01, false);
+        let ended: Vec<f32> = quiet.iter().filter_map(|&(_, ended)| ended).collect();
+        assert_eq!(ended.len(), 1);
+        assert!((ended[0] - 1.5).abs() < 0.02, "{ended:?}");
+        assert_eq!(buzz.update(false, 0.01), (0.0, None), "quiet again");
+    }
+
+    #[test]
+    fn a_short_phone_beep_does_not_buzz_and_a_long_sound_stops_buzzing() {
+        let mut buzz = PhoneBuzz::default();
+        let beep = ring(&mut buzz, 20, 0.01, true);
+        assert!(beep.iter().all(|&(speed, _)| speed == 0.0), "0.2 s: a click or a beep");
+        let after = ring(&mut buzz, 20, 0.01, false);
+        assert!(after.iter().all(|&(speed, _)| speed == 0.0));
+        assert_eq!(after.iter().filter(|(_, ended)| ended.is_some()).count(), 1);
+        let mut buzz = PhoneBuzz::default();
+        ring(&mut buzz, 2_000, 0.01, true);
+        let long = ring(&mut buzz, 300, 0.01, true);
+        assert!(long[5..].iter().all(|&(speed, _)| speed == 0.0), "past 20 s: none");
     }
 }

@@ -45,7 +45,7 @@ use larp_core::steampad::{self, Family};
 
 use super::ps5_trigger::Trigger;
 use super::steamcontroller::{
-    self, Extras, HapticRumble, HapticStats, Mapper, Reader, TriggerFeel,
+    self, Extras, HapticRumble, HapticStats, Mapper, PhoneBuzz, Reader, TriggerFeel,
 };
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
@@ -73,6 +73,9 @@ const RUMBLE_STEP: u16 = 1024;
 /// How often `play.log` says how far apart the haptic sounds and the grips
 /// were (when anything sounded or rumbled).
 const HAPTIC_REPORT: Duration = Duration::from_secs(30);
+/// How many phone sounds `play.log` names one by one; later ones are only
+/// counted in the 30-s line.
+const PHONE_LOGS: u32 = 40;
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 #[cfg(test)]
@@ -790,6 +793,13 @@ struct Thread<'a> {
     /// (2026)'s grips, and whether a trigger has reached them (said once).
     triggers_on: bool,
     triggers_felt: bool,
+    /// Whether the phone's sounds buzz a Steam Controller (2026)'s grips, the
+    /// buzz, when it was last worked out, and the phone sounds named in
+    /// `play.log` so far.
+    phone_on: bool,
+    phone: PhoneBuzz,
+    phone_read: Instant,
+    phone_logged: u32,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -825,6 +835,10 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         stats_since: Instant::now(),
         triggers_on: false,
         triggers_felt: false,
+        phone_on: false,
+        phone: PhoneBuzz::default(),
+        phone_read: Instant::now(),
+        phone_logged: 0,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -879,6 +893,8 @@ impl Thread<'_> {
                     self.triggers_on = false;
                     playstation::steam_controller_effects(false);
                 }
+                self.phone_on = false;
+                self.phone = PhoneBuzz::default();
             }
         }
         self.refused.retain(|id| listed.contains(id));
@@ -968,6 +984,7 @@ impl Thread<'_> {
                     let steam = Steam::open(&self.api, &self.newer, self.version, gamepad, slot);
                     self.hear_haptics(slot);
                     self.feel_triggers(slot);
+                    self.feel_phone(slot);
                     Some(steam)
                 }
                 (Family::SteamController2026, true) => {
@@ -1101,13 +1118,62 @@ impl Thread<'_> {
         }
     }
 
+    /// Starts buzzing the grips of the Steam Controller (2026) in `slot` while
+    /// the phone rings, when `steam_phone_buzz` wants it, and says how.
+    fn feel_phone(&mut self, slot: usize) {
+        if self.phone_on || self.steam_config.phone_buzz <= 0.0 {
+            return;
+        }
+        if haptics::take_phone_sound().is_some() {
+            self.phone_on = true;
+            self.phone_read = Instant::now();
+            tracing::info!(
+                slot,
+                buzz = self.steam_config.phone_buzz,
+                "host pads: Steam Controller (2026) phone: the grips buzz while the phone rings (the sounds the PS5 \
+                 plays on a DualSense's speaker, route 6; they stay on the TV) (steam_phone_buzz)"
+            );
+        } else {
+            tracing::info!(
+                slot,
+                "host pads: Steam Controller (2026) phone: no buzz, the phone's sounds cannot be seen (no route \
+                 hook: LARP_DS_HAPTICS=0, LARP_DUALSENSE=0 or another build)"
+            );
+        }
+    }
+
+    /// The phone's buzz now (0 to 1), noting and naming a phone sound that
+    /// ended ([`PhoneBuzz`]).
+    fn phone_buzz(&mut self, now: Instant) -> f32 {
+        if !self.phone_on {
+            return 0.0;
+        }
+        let seen = haptics::take_phone_sound().unwrap_or(false);
+        let since = std::mem::replace(&mut self.phone_read, now);
+        let dt = now.saturating_duration_since(since).as_secs_f32();
+        let (buzz, ended) = self.phone.update(seen, dt);
+        if let Some(seconds) = ended {
+            self.haptic_stats.note_phone(seconds);
+            if self.phone_logged < PHONE_LOGS {
+                self.phone_logged += 1;
+                tracing::info!(
+                    seconds,
+                    buzzed = seconds >= steamcontroller::PHONE_START,
+                    "host pads: a phone sound (route 6, the PS5's pad speaker) ended"
+                );
+            }
+        }
+        buzz
+    }
+
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops. A Steam
     /// Controller (2026) gets them spread over both grips and at the
     /// strength `controls.ini` asks for ([`steamcontroller::Config::rumble`]),
     /// and, as `steam_rumble_source` says, each grip the title's haptic
     /// sounds of its side ([`steamcontroller::Config::grip_rumble`]), and
-    /// each grip its trigger's effects ([`TriggerFeel`]).
+    /// each grip its trigger's effects ([`TriggerFeel`]) and the phone's buzz
+    /// ([`PhoneBuzz`]).
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         let now = Instant::now();
@@ -1132,6 +1198,7 @@ impl Thread<'_> {
         let effects =
             if self.triggers_on { playstation::steam_effects() } else { [Trigger::Off; 2] };
         let feel_on = self.steam_config.trigger_feel > 0.0;
+        let buzz = self.phone_buzz(now);
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
@@ -1159,7 +1226,7 @@ impl Thread<'_> {
                         );
                     }
                     let grips =
-                        self.steam_config.grips(pad.asked, haptic, triggers, self.haptics_on);
+                        self.steam_config.grips(pad.asked, haptic, triggers, buzz, self.haptics_on);
                     if self.haptics_on {
                         self.haptic_stats.note_grips(grips);
                     }
@@ -1191,7 +1258,7 @@ impl Thread<'_> {
             }
             pad.rumble = (!stop).then_some(((low, high), now));
         }
-        let reporting = self.haptics_on || self.triggers_on;
+        let reporting = self.haptics_on || self.triggers_on || self.phone_on;
         if reporting && now.saturating_duration_since(self.stats_since) >= HAPTIC_REPORT {
             self.stats_since = now;
             if let Some(seen) = self.haptic_stats.take() {

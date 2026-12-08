@@ -38,6 +38,11 @@
 //! stay on the TV. `LARP_DS_SPEAKER_GAIN_DB` sets the speaker's gain (default
 //! 0 dB).
 //!
+//! The stub that keeps route 6 also marks, each time it runs, that a sound
+//! for the pad speaker is playing ([`take_phone_sound`]), wherever it goes: a
+//! Steam Controller (2026), which has no speaker, buzzes its grips while the
+//! phone rings, the sound staying on the TV.
+//!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
 //! audio to the controller) and +20 dB on the PS5 (`Haptics_PS5_Gain`); the
@@ -231,6 +236,35 @@ static PAD_DESCRIBED: AtomicBool = AtomicBool::new(false);
 static ROUTED: AtomicU32 = AtomicU32::new(0);
 /// The u32 in our page the route rewrite's stub loads (0: not hooked).
 static ROUTE_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// The u32 in our page the route rewrite's stub sets to 1 each time a voice
+/// with route 6 (a sound for the pad speaker) is updated (0: not hooked).
+static PHONE_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a sound for the pad speaker (route 6: the phone's ring and the
+/// like) played since the last call; none when the route stub is not in.
+pub(super) fn take_phone_sound() -> Option<bool> {
+    let slot = PHONE_SLOT.load(Ordering::Acquire);
+    // SAFETY: an aligned u32 in our own page, alive for the process; the
+    // title's mixer only stores 1 in it.
+    (slot != 0).then(|| unsafe { (*(slot as *const AtomicU32)).swap(0, Ordering::Relaxed) != 0 })
+}
+
+/// The route rewrite's stub, at `at`: marks `seen` (`mov dword [rip+..], 1`),
+/// loads the route from `slot` into edi (`mov edi, [rip+..]`), and jumps on to
+/// `next` (`jmp [rip+0]; dq next`). None when `seen` or `slot` is out of
+/// rel32 reach. No flags change: the code it stands for was a `mov`.
+fn rewrite_stub(at: usize, seen: usize, slot: usize, next: usize) -> Option<[u8; 30]> {
+    let rel = |end: usize, to: usize| i32::try_from(to as i64 - end as i64).ok();
+    let mut stub = [0u8; 30];
+    stub[..2].copy_from_slice(&[0xc7, 0x05]);
+    stub[2..6].copy_from_slice(&rel(at + 10, seen)?.to_le_bytes());
+    stub[6..10].copy_from_slice(&1u32.to_le_bytes());
+    stub[10..12].copy_from_slice(&[0x8b, 0x3d]);
+    stub[12..16].copy_from_slice(&rel(at + 16, slot)?.to_le_bytes());
+    stub[16..18].copy_from_slice(&[0xff, 0x25]);
+    stub[22..].copy_from_slice(&(next as u64).to_le_bytes());
+    Some(stub)
+}
 /// Speaker gain, as f32 bits (linear; 0x3f80_0000 is 1.0).
 static SPK_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
@@ -989,23 +1023,24 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
     }
     let page = page as usize;
     // Two absolute jumps (`jmp [rip+0]; dq target`), 16 bytes apart; then
-    // the rewrite's stub (`mov edi, [rip+disp]; jmp [rip+0]; dq next`) and
-    // the u32 it loads.
+    // the rewrite's stub ([`rewrite_stub`], 30 bytes), the u32 it loads and
+    // the u32 it marks.
     let tail_stub = page;
     let route_stub = page + 16;
-    let rewrite_stub = page + 32;
+    let rewrite_at = page + 32;
     let slot = page + 64;
+    let seen = page + 68;
     let jump = |to: usize| -> [u8; 14] {
         let mut j = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         j[6..].copy_from_slice(&(to as u64).to_le_bytes());
         j
     };
     let rel = |from: usize, to: usize| i32::try_from(to as i64 - from as i64).ok();
-    let (Some(tail_rel), Some(route_rel), Some(rewrite_rel), Some(slot_rel)) = (
+    let (Some(tail_rel), Some(route_rel), Some(rewrite_rel), Some(stub)) = (
         rel(base + PAD_HAPTICS_TAIL + 5, tail_stub),
         rel(base + ROUTE_TABLE, route_stub),
-        rel(base + ROUTE_REWRITE + 5, rewrite_stub),
-        rel(rewrite_stub + 6, slot),
+        rel(base + ROUTE_REWRITE + 5, rewrite_at),
+        rewrite_stub(rewrite_at, seen, slot, base + ROUTE_REWRITE_NEXT),
     ) else {
         return false;
     };
@@ -1016,14 +1051,12 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
         std::ptr::copy_nonoverlapping(after.as_ptr(), tail_stub as *mut u8, after.len());
         let route = jump(speaker_route as extern "system" fn(usize, u32, u32) -> i32 as usize);
         std::ptr::copy_nonoverlapping(route.as_ptr(), route_stub as *mut u8, route.len());
-        let mut load = [0x8b, 0x3d, 0, 0, 0, 0];
-        load[2..].copy_from_slice(&slot_rel.to_le_bytes());
-        std::ptr::copy_nonoverlapping(load.as_ptr(), rewrite_stub as *mut u8, load.len());
-        let on = jump(base + ROUTE_REWRITE_NEXT);
-        std::ptr::copy_nonoverlapping(on.as_ptr(), (rewrite_stub + 6) as *mut u8, on.len());
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), rewrite_at as *mut u8, stub.len());
         (*(slot as *const AtomicU32)).store(2, Ordering::Relaxed);
+        (*(seen as *const AtomicU32)).store(0, Ordering::Relaxed);
     }
     ROUTE_SLOT.store(slot, Ordering::Release);
+    PHONE_SLOT.store(seen, Ordering::Release);
     let mut tail = [0xe9, 0, 0, 0, 0];
     tail[1..].copy_from_slice(&tail_rel.to_le_bytes());
     // SAFETY: sites checked above, in the mapped image, before the title runs.
@@ -1493,6 +1526,25 @@ mod tests {
         let mut out = [9.0f32; 4];
         interleave(&[], &[[0.3, 0.3]], 1.0, 0.0, 4, &mut out);
         assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn the_route_stub_marks_a_phone_sound_and_loads_the_route() {
+        let at = 0x7ff0_0000_0020;
+        let stub = rewrite_stub(at, at + 36, at + 32, 0x14de_67b8).expect("in reach");
+        // mov dword [rip+26], 1: the mark, 36 bytes on from the stub's start.
+        assert_eq!(stub[..2], [0xc7, 0x05]);
+        assert_eq!(i32::from_le_bytes(stub[2..6].try_into().unwrap()), 26);
+        assert_eq!(u32::from_le_bytes(stub[6..10].try_into().unwrap()), 1);
+        // mov edi, [rip+16]: the route, 32 bytes on.
+        assert_eq!(stub[10..12], [0x8b, 0x3d]);
+        assert_eq!(i32::from_le_bytes(stub[12..16].try_into().unwrap()), 16);
+        // jmp [rip+0]; dq next.
+        assert_eq!(stub[16..22], [0xff, 0x25, 0, 0, 0, 0]);
+        assert_eq!(u64::from_le_bytes(stub[22..].try_into().unwrap()), 0x14de_67b8);
+        // It ends before the route's u32 (page + 64, the stub at page + 32).
+        assert!(32 + stub.len() <= 64);
+        assert_eq!(rewrite_stub(at, at + (1 << 33), at + 32, 0), None, "out of reach");
     }
 
     #[test]
