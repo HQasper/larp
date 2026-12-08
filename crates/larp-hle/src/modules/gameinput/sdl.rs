@@ -43,11 +43,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use larp_core::steampad::{self, Family};
 
-use super::steamcontroller::{self, Extras, HapticRumble, HapticStats, Mapper, Reader};
+use super::ps5_trigger::Trigger;
+use super::steamcontroller::{
+    self, Extras, HapticRumble, HapticStats, Mapper, Reader, TriggerFeel,
+};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, devices, haptics, host, lock,
-    steaminput,
+    playstation, steaminput,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -568,6 +571,10 @@ struct Steam {
     mapper: Mapper,
     /// Its grips' rumble from the title's haptic sounds.
     haptic: HapticRumble,
+    /// Its grips' feel of the title's trigger effects, and when it was last
+    /// worked out.
+    triggers: TriggerFeel,
+    felt: Instant,
     gyro: bool,
     touchpads: c_int,
     touches: Touches,
@@ -620,6 +627,8 @@ impl Steam {
         Steam {
             mapper: Mapper::default(),
             haptic: HapticRumble::default(),
+            triggers: TriggerFeel::default(),
+            felt: Instant::now(),
             gyro,
             touchpads,
             touches,
@@ -667,6 +676,7 @@ impl Steam {
             grip_sense,
             stick_touch,
             in_vehicle: crate::vehicle::seat() != crate::vehicle::Seat::None,
+            r2_notch: steamcontroller::resistance_start(playstation::steam_effects()[1]),
         }
     }
 }
@@ -776,6 +786,10 @@ struct Thread<'a> {
     /// For `play.log`: the sounds and the grips since `stats_since`.
     haptic_stats: HapticStats,
     stats_since: Instant,
+    /// Whether the title's trigger effects are taken for a Steam Controller
+    /// (2026)'s grips, and whether a trigger has reached them (said once).
+    triggers_on: bool,
+    triggers_felt: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -809,6 +823,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         haptics_heard: false,
         haptic_stats: HapticStats::default(),
         stats_since: Instant::now(),
+        triggers_on: false,
+        triggers_felt: false,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -854,9 +870,15 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
-            if self.haptics_on && self.pads.iter().flatten().all(|pad| pad.steam.is_none()) {
-                self.haptics_on = false;
-                haptics::measure_peaks(false);
+            if self.pads.iter().flatten().all(|pad| pad.steam.is_none()) {
+                if self.haptics_on {
+                    self.haptics_on = false;
+                    haptics::measure_peaks(false);
+                }
+                if self.triggers_on {
+                    self.triggers_on = false;
+                    playstation::steam_controller_effects(false);
+                }
             }
         }
         self.refused.retain(|id| listed.contains(id));
@@ -945,6 +967,7 @@ impl Thread<'_> {
                 (Family::SteamController2026, false) => {
                     let steam = Steam::open(&self.api, &self.newer, self.version, gamepad, slot);
                     self.hear_haptics(slot);
+                    self.feel_triggers(slot);
                     Some(steam)
                 }
                 (Family::SteamController2026, true) => {
@@ -1051,12 +1074,40 @@ impl Thread<'_> {
         }
     }
 
+    /// Starts taking the title's trigger effects for the Steam Controller
+    /// (2026) in `slot`, when `steam_trigger_feel` or `steam_trigger_hold`
+    /// wants them, and says how.
+    fn feel_triggers(&mut self, slot: usize) {
+        if self.triggers_on || !self.steam_config.wants_triggers() {
+            return;
+        }
+        self.triggers_on = true;
+        if playstation::steam_controller_effects(true) {
+            tracing::info!(
+                slot,
+                feel = self.steam_config.trigger_feel,
+                hold = self.steam_config.trigger_hold,
+                "host pads: Steam Controller (2026) triggers: the game's trigger effects (the PS5's adaptive \
+                 triggers) and trigger rumble in the grips, each trigger its own grip (steam_trigger_feel, \
+                 steam_trigger_hold)"
+            );
+        } else {
+            tracing::info!(
+                slot,
+                "host pads: Steam Controller (2026) triggers: the game's trigger effects cannot be taken (no \
+                 trigger hook: LARP_DS_TRIGGERS=0, LARP_DUALSENSE=0 or another build); the grips get the game's \
+                 trigger rumble alone"
+            );
+        }
+    }
+
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops. A Steam
     /// Controller (2026) gets them spread over both grips and at the
     /// strength `controls.ini` asks for ([`steamcontroller::Config::rumble`]),
     /// and, as `steam_rumble_source` says, each grip the title's haptic
-    /// sounds of its side ([`steamcontroller::Config::grip_rumble`]).
+    /// sounds of its side ([`steamcontroller::Config::grip_rumble`]), and
+    /// each grip its trigger's effects ([`TriggerFeel`]).
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         let now = Instant::now();
@@ -1078,6 +1129,9 @@ impl Thread<'_> {
         } else {
             ([0.0; 2], 0.0)
         };
+        let effects =
+            if self.triggers_on { playstation::steam_effects() } else { [Trigger::Off; 2] };
+        let feel_on = self.steam_config.trigger_feel > 0.0;
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
@@ -1086,13 +1140,32 @@ impl Thread<'_> {
                 pad.asked = speeds;
             }
             let (low, high) = match &mut pad.steam {
-                Some(steam) if self.haptics_on => {
-                    let haptic = steam.haptic.update(peaks, dt);
-                    let grips = self.steam_config.grip_rumble(pad.asked, haptic);
-                    self.haptic_stats.note_grips(grips);
+                Some(steam) => {
+                    let haptic =
+                        if self.haptics_on { steam.haptic.update(peaks, dt) } else { [0.0; 2] };
+                    let levels = if feel_on { super::trigger_levels(slot) } else { [0.0; 2] };
+                    let since = std::mem::replace(&mut steam.felt, now);
+                    let felt = now.saturating_duration_since(since).as_secs_f32();
+                    let pulls = [pad.state.left_trigger, pad.state.right_trigger];
+                    let (triggers, clicks) = steam.triggers.update(effects, pulls, levels, felt);
+                    if !self.triggers_felt && feel_on && triggers != [0.0; 2] {
+                        self.triggers_felt = true;
+                        tracing::info!(
+                            slot,
+                            left = triggers[0],
+                            right = triggers[1],
+                            effects = ?effects,
+                            "host pads: the game's triggers reach the Steam Controller (2026)'s grips"
+                        );
+                    }
+                    let grips =
+                        self.steam_config.grips(pad.asked, haptic, triggers, self.haptics_on);
+                    if self.haptics_on {
+                        self.haptic_stats.note_grips(grips);
+                    }
+                    self.haptic_stats.note_clicks(clicks);
                     grips
                 }
-                Some(_) => self.steam_config.game_rumble(pad.asked.0, pad.asked.1),
                 None => pad.asked,
             };
             if !rumble_due(pad.rumble, (low, high), asked[slot].is_some(), now) {
@@ -1118,7 +1191,8 @@ impl Thread<'_> {
             }
             pad.rumble = (!stop).then_some(((low, high), now));
         }
-        if self.haptics_on && now.saturating_duration_since(self.stats_since) >= HAPTIC_REPORT {
+        let reporting = self.haptics_on || self.triggers_on;
+        if reporting && now.saturating_duration_since(self.stats_since) >= HAPTIC_REPORT {
             self.stats_since = now;
             if let Some(seen) = self.haptic_stats.take() {
                 tracing::info!("host pads: haptic sounds, last 30 s: {seen}");

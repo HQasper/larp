@@ -1562,6 +1562,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         playstation::set_levels(left_trigger, right_trigger);
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    TRIGGER_LEVELS[device.index].store(
+        u32::from(speed(left_trigger)) << 16 | u32::from(speed(right_trigger)),
+        Ordering::Relaxed,
+    );
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the
@@ -1573,6 +1577,21 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
 }
 
 const RUMBLE_SET: u64 = 1 << 32;
+
+/// The title's trigger motor levels per slot (`SetRumble`'s third and
+/// fourth), left in the high half: XInput has no trigger motors, so they go
+/// nowhere else; a Steam Controller (2026) feels them in its grips.
+static TRIGGER_LEVELS: [AtomicU32; PADS] = [const { AtomicU32::new(0) }; PADS];
+
+/// The title's trigger motor levels for `slot` (left, right; 0 to 1).
+pub(super) fn trigger_levels(slot: usize) -> [f32; 2] {
+    let Some(levels) = TRIGGER_LEVELS.get(slot) else {
+        return [0.0; 2];
+    };
+    let levels = levels.load(Ordering::Relaxed);
+    let level = |speed: u32| (speed & 0xffff) as f32 / f32::from(u16::MAX);
+    [level(levels >> 16), level(levels)]
+}
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),

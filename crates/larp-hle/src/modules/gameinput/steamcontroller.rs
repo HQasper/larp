@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 
+use super::ps5_trigger::Trigger as Effect;
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
@@ -167,6 +168,8 @@ pub(super) struct HapticStats {
     /// grip a quarter of full or more above the other.
     rumbling: u32,
     apart: u32,
+    /// Trigger clicks begun.
+    clicks: u32,
 }
 
 impl HapticStats {
@@ -198,11 +201,16 @@ impl HapticStats {
         }
     }
 
+    /// Trigger clicks begun in a reading.
+    pub(super) fn note_clicks(&mut self, clicks: u32) {
+        self.clicks += clicks;
+    }
+
     /// What was noted, said in a line, and a fresh start; none when nothing
     /// sounded or rumbled.
     pub(super) fn take(&mut self) -> Option<String> {
         let seen = std::mem::take(self);
-        if seen.sounding == 0 && seen.rumbling == 0 {
+        if seen.sounding == 0 && seen.rumbling == 0 && seen.clicks == 0 {
             return None;
         }
         let percent = |part: u32, of: u32| {
@@ -214,7 +222,8 @@ impl HapticStats {
         Some(format!(
             "{} readings with sound, one side at least twice the other in {:.0} % of them; \
              left mean {:.3} max {:.3}, right mean {:.3} max {:.3}; \
-             {} readings with the grips rumbling, one grip a quarter of full above the other in {:.0} % of them",
+             {} readings with the grips rumbling, one grip a quarter of full above the other in {:.0} % of them; \
+             {} trigger clicks",
             seen.sounding,
             percent(seen.one_sided, seen.sounding),
             mean(0),
@@ -223,6 +232,7 @@ impl HapticStats {
             seen.max[1],
             seen.rumbling,
             percent(seen.apart, seen.rumbling),
+            seen.clicks,
         ))
     }
 }
@@ -271,6 +281,16 @@ pub(super) struct Config {
     /// louder side) to this power. 1 as the title pans the sound, 0 the same
     /// in both grips, 2 (default) the quieter side clearly weaker.
     pub haptics_width: f32,
+    /// The title's trigger effects (the PS5 build's adaptive triggers) and
+    /// its trigger motor levels in the grips, times their usual (0 to 2; 0
+    /// off): a click where an effect's resistance begins or gives way, its
+    /// vibration, each in its own trigger's grip.
+    pub trigger_feel: f32,
+    /// In a vehicle, R2 between this far below and above where the title's
+    /// R2 effect's resistance begins (the PS5's throttle notch) counts as
+    /// right there, so a steady pull holds a steady pace (0 to 0.15 of the
+    /// pull; 0 off).
+    pub trigger_hold: f32,
     pub reader: Reader,
 }
 
@@ -384,6 +404,8 @@ impl Default for Config {
             rumble_source: RumbleSource::Both,
             haptics_strength: 1.0,
             haptics_width: 2.0,
+            trigger_feel: 1.0,
+            trigger_hold: 0.05,
             reader: Reader::Larp,
         }
     }
@@ -454,6 +476,8 @@ impl Config {
         take("steam_rumble_balance", &mut |v| number(v, -0.5..=0.5, &mut config.rumble_balance));
         take("steam_haptics_strength", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_strength));
         take("steam_haptics_width", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_width));
+        take("steam_trigger_feel", &mut |v| number(v, 0.0..=2.0, &mut config.trigger_feel));
+        take("steam_trigger_hold", &mut |v| number(v, 0.0..=0.15, &mut config.trigger_hold));
         take("steam_rumble_source", &mut |v| {
             config.rumble_source = match v.trim().to_ascii_lowercase().as_str() {
                 "game" | "rumble" => RumbleSource::Game,
@@ -557,6 +581,40 @@ impl Config {
         self.balance(self.rumble(low, high))
     }
 
+    /// The grips' speeds: the title's rumble and, when `sounds` (the haptic
+    /// sounds can be heard), its haptic sounds ([`Self::grip_rumble`]), and
+    /// in each grip the stronger of that and its trigger's feel `triggers`
+    /// ([`TriggerFeel`], 0 to 1) at `trigger_feel` and `rumble_strength`.
+    pub(super) fn grips(
+        &self,
+        game: (u16, u16),
+        haptic: [f32; 2],
+        triggers: [f32; 2],
+        sounds: bool,
+    ) -> (u16, u16) {
+        let rumble = if sounds {
+            self.grip_rumble(game, haptic)
+        } else {
+            self.game_rumble(game.0, game.1)
+        };
+        let feel = self.trigger_feel.clamp(0.0, 2.0) * self.rumble_strength.clamp(0.0, 2.0);
+        let full = f32::from(u16::MAX);
+        let speed = |t: f32| {
+            if t.is_finite() {
+                ((t.clamp(0.0, 1.0) * feel).min(1.0) * full).round() as u16
+            } else {
+                0
+            }
+        };
+        let (left, right) = self.balance((speed(triggers[0]), speed(triggers[1])));
+        (rumble.0.max(left), rumble.1.max(right))
+    }
+
+    /// Whether the grips want the title's trigger effects.
+    pub(super) fn wants_triggers(&self) -> bool {
+        self.trigger_feel > 0.0 || self.trigger_hold > 0.0
+    }
+
     /// The grips' speeds (left, right) moved toward one grip as
     /// `rumble_balance` says; past full stays full.
     fn balance(&self, (left, right): (u16, u16)) -> (u16, u16) {
@@ -612,6 +670,9 @@ pub(super) struct Extras {
     /// Whether the player sits in a vehicle, where the left trigger brakes
     /// instead of aiming (`crate::vehicle::seat`; on foot when unknown).
     pub in_vehicle: bool,
+    /// Where the title's R2 effect's resistance begins (0 to 1 of the pull),
+    /// while it has one ([`resistance_start`]).
+    pub r2_notch: Option<f32>,
 }
 
 /// A camera turn in radians: heading (left positive, as the title's
@@ -765,7 +826,135 @@ impl Mapper {
                 turn.pitch += pitch * scale * invert;
             }
         }
+        // In a vehicle, R2 near the notch is held right at it.
+        if let Some(notch) = extras.r2_notch
+            && extras.in_vehicle
+            && config.trigger_hold > 0.0
+            && (state.right_trigger - notch).abs() <= config.trigger_hold
+        {
+            state.right_trigger = notch;
+        }
         turn
+    }
+}
+
+/// How long a trigger click is held in the grip: a motor cannot show less.
+const CLICK_TIME: f32 = 0.04;
+/// A trigger past this little has a finger on it: a trigger's vibration is
+/// felt only then, as on a DualSense.
+const FINGER_ON: f32 = 0.05;
+/// A trigger effect's vibration in the grip, times its amplitude's share:
+/// the DualSense's trigger motors are small.
+const TRIGGER_BUZZ: f32 = 0.5;
+/// The title's trigger motor levels (Xbox impulse triggers) in the grips.
+const TRIGGER_MOTOR: f32 = 0.7;
+
+/// The zone (0 to 9) of a trigger pulled `pull` (0 to 1), as the effects
+/// count their positions.
+fn zone(pull: f32) -> usize {
+    ((pull.clamp(0.0, 1.0) * 10.0) as usize).min(9)
+}
+
+/// Where `effect`'s resistance begins (0 to 1 of the pull); none for an
+/// effect without one or with it from the very start.
+pub(super) fn resistance_start(effect: Effect) -> Option<f32> {
+    let at = match effect {
+        Effect::Feedback { position, strength } if strength > 0 => position,
+        Effect::Weapon { start, .. } | Effect::Slope { start, .. } => start,
+        Effect::MultiFeedback(zones) => zones.iter().position(|&z| z > 0)? as u8,
+        _ => return None,
+    };
+    (at > 0 && at < 10).then(|| f32::from(at) / 10.0)
+}
+
+/// The click a trigger moved from `from` to `to` under `effect` gives (its
+/// speed, 0 to 1): where a resistance begins (either way), and a stronger
+/// one where a weapon's gives way (pulled through); none otherwise.
+fn click(effect: Effect, from: f32, to: f32) -> Option<f32> {
+    let crossed = |at: u8| (from < f32::from(at) / 10.0) != (to < f32::from(at) / 10.0);
+    let share = |strength: u8| f32::from(strength.min(8)) / 8.0;
+    let tick = |strength: u8| 0.3 + 0.5 * share(strength);
+    let snap = |strength: u8| 0.6 + 0.4 * share(strength);
+    match effect {
+        Effect::Weapon { start, end, strength } => {
+            if from < to && crossed(end) {
+                Some(snap(strength))
+            } else {
+                (start > 0 && crossed(start)).then(|| tick(strength))
+            }
+        }
+        Effect::Feedback { position, strength } => {
+            (position > 0 && strength > 0 && crossed(position)).then(|| tick(strength))
+        }
+        Effect::Slope { start, start_strength, end_strength, .. } => {
+            (start > 0 && crossed(start)).then(|| tick(start_strength.max(end_strength)))
+        }
+        Effect::MultiFeedback(zones) => {
+            let (was, is) = (zone(from), zone(to));
+            let passed = if was < is { was + 1..=is } else { is..=was.checked_sub(1)? };
+            let strongest = passed.map(|z| zones[z]).max()?;
+            (strongest > zones[was]).then(|| tick(strongest))
+        }
+        _ => None,
+    }
+}
+
+/// The vibration (0 to 1) `effect` gives a trigger pulled `pull`, with a
+/// finger on it.
+fn buzz(effect: Effect, pull: f32) -> f32 {
+    if pull < FINGER_ON {
+        return 0.0;
+    }
+    let amplitude = match effect {
+        Effect::Vibration { position, amplitude, .. } if pull >= f32::from(position) / 10.0 => {
+            amplitude
+        }
+        Effect::MultiVibration { amplitudes, .. } => amplitudes[zone(pull)],
+        _ => 0,
+    };
+    f32::from(amplitude.min(8)) / 8.0 * TRIGGER_BUZZ
+}
+
+/// The title's trigger effects and trigger motor levels as each trigger's
+/// grip feels them.
+#[derive(Debug, Default)]
+pub(super) struct TriggerFeel {
+    /// Each trigger's pull at the last read.
+    last: [Option<f32>; 2],
+    /// Each grip's click: seconds left, and its speed.
+    clicks: [(f32, f32); 2],
+}
+
+impl TriggerFeel {
+    /// Takes L2's and R2's effects, their pulls (0 to 1) and the title's
+    /// trigger motor levels this read, `dt` seconds after the last, and
+    /// gives each grip's speed (0 to 1) before the strengths, and how many
+    /// clicks began.
+    pub(super) fn update(
+        &mut self,
+        effects: [Effect; 2],
+        pulls: [f32; 2],
+        levels: [f32; 2],
+        dt: f32,
+    ) -> ([f32; 2], u32) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let mut speeds = [0.0; 2];
+        let mut began = 0;
+        for side in 0..2 {
+            let pull = if pulls[side].is_finite() { pulls[side].clamp(0.0, 1.0) } else { 0.0 };
+            let (left, speed) = &mut self.clicks[side];
+            *left -= dt;
+            if let Some(from) = self.last[side].replace(pull)
+                && let Some(strength) = click(effects[side], from, pull)
+            {
+                (*left, *speed) = (CLICK_TIME, strength);
+                began += 1;
+            }
+            let clicking = if *left > 0.0 { *speed } else { 0.0 };
+            let level = if levels[side].is_finite() { levels[side].clamp(0.0, 1.0) } else { 0.0 };
+            speeds[side] = clicking.max(buzz(effects[side], pull)).max(level * TRIGGER_MOTOR);
+        }
+        (speeds, began)
     }
 }
 
@@ -823,6 +1012,8 @@ mod tests {
         assert_eq!(config.reader, Reader::Larp, "larp reads the controller, Steam started or not");
         assert_eq!(config.rumble_source, RumbleSource::Both);
         assert_eq!(config.rumble_balance, -0.1, "the left grip a little stronger");
+        assert_eq!((config.trigger_feel, config.trigger_hold), (1.0, 0.05));
+        assert!(config.wants_triggers());
         assert!(config.turns_camera());
     }
 
@@ -848,6 +1039,8 @@ mod tests {
             ("steam_rumble_source", "Haptics"),
             ("steam_haptics_strength", "1.5"),
             ("steam_haptics_width", "3"),
+            ("steam_trigger_feel", "0.5"),
+            ("steam_trigger_hold", "0.2"),
         ]));
         assert_eq!(config.grips[0], Binding::buttons(X));
         assert!(config.grips[1].right_trigger);
@@ -868,9 +1061,16 @@ mod tests {
         assert_eq!(config.rumble_source, RumbleSource::Haptics);
         assert_eq!(config.haptics_strength, 1.5);
         assert_eq!(config.haptics_width, 3.0);
+        assert_eq!(config.trigger_feel, 0.5);
+        assert_eq!(config.trigger_hold, 0.05, "out of range keeps the default");
         assert_eq!(
             refused,
-            ["steam_l5 = jump", "steam_trackpad_sensitivity = 99", "steam_rumble_mix = 1.5"]
+            [
+                "steam_l5 = jump",
+                "steam_trackpad_sensitivity = 99",
+                "steam_rumble_mix = 1.5",
+                "steam_trigger_hold = 0.2"
+            ]
         );
         let (off, _) = Config::from_ini(&ini(&[("steam_gyro", "off"), ("steam_right_pad", "click")]));
         assert!(!off.turns_camera());
@@ -1284,11 +1484,16 @@ mod tests {
         assert!(line.contains("left mean 0.300 max 0.400, right mean 0.250 max 0.400;"), "{line}");
         assert!(
             line.ends_with(
-                "2 readings with the grips rumbling, one grip a quarter of full above the other in 50 % of them"
+                "2 readings with the grips rumbling, one grip a quarter of full above the other in 50 % of them; \
+                 0 trigger clicks"
             ),
             "{line}"
         );
         assert_eq!(stats.take(), None, "taken: a fresh start");
+        stats.note_clicks(2);
+        stats.note_clicks(1);
+        let line = stats.take().expect("the triggers clicked");
+        assert!(line.ends_with("; 3 trigger clicks"), "{line}");
     }
 
     #[test]
@@ -1379,5 +1584,164 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Mapper::default().map(&config, &driving, braking, 0.01), Turn::default());
+    }
+
+    /// Whether each grip's speed is `want`'s, to a float's rounding, and
+    /// `clicks` clicks began.
+    fn felt(got: ([f32; 2], u32), want: [f32; 2], clicks: u32) -> bool {
+        let near = |side: usize| (got.0[side] - want[side]).abs() < 1e-5;
+        near(0) && near(1) && got.1 == clicks
+    }
+
+    #[test]
+    fn a_weapon_trigger_ticks_where_its_resistance_begins_and_snaps_where_it_gives_way() {
+        let weapon = [Effect::Off, Effect::Weapon { start: 2, end: 5, strength: 8 }];
+        let mut feel = TriggerFeel::default();
+        let mut r2 = |pull: f32, dt: f32| feel.update(weapon, [0.0, pull], [0.0; 2], dt);
+        assert!(felt(r2(0.0, 0.01), [0.0, 0.0], 0), "the first read crosses nothing");
+        assert!(felt(r2(0.3, 0.01), [0.0, 0.8], 1), "into the resistance: a tick");
+        assert!(felt(r2(0.3, 0.01), [0.0, 0.8], 0), "a click lasts");
+        assert!(felt(r2(0.35, 0.05), [0.0, 0.0], 0), "and ends");
+        assert!(felt(r2(0.6, 0.01), [0.0, 1.0], 1), "through: it gives way, a snap");
+        assert!(felt(r2(0.4, 0.05), [0.0, 0.0], 0), "back over the break: nothing");
+        assert!(felt(r2(0.1, 0.05), [0.0, 0.8], 1), "out of the resistance: a tick");
+        let soft = [Effect::Weapon { start: 2, end: 5, strength: 1 }, Effect::Off];
+        let mut feel = TriggerFeel::default();
+        let mut l2 = |pull: f32| feel.update(soft, [pull, 0.0], [0.0; 2], 0.01);
+        l2(0.0);
+        assert!(felt(l2(0.9), [0.65, 0.0], 1), "a weak one, softer");
+    }
+
+    #[test]
+    fn a_resistance_ticks_where_it_begins_either_way_and_a_bump_where_it_is_stronger() {
+        let feedback = [Effect::Feedback { position: 7, strength: 6 }; 2];
+        let mut feel = TriggerFeel::default();
+        let mut l2 = |pull: f32, dt: f32| feel.update(feedback, [pull, 0.0], [0.0; 2], dt);
+        l2(0.5, 0.01);
+        assert!(felt(l2(0.75, 0.01), [0.675, 0.0], 1));
+        assert!(felt(l2(0.9, 0.05), [0.0, 0.0], 0));
+        assert!(felt(l2(0.6, 0.05), [0.675, 0.0], 1), "and on the way out");
+        let from_start = [Effect::Feedback { position: 0, strength: 8 }; 2];
+        let pulled = feel.update(from_start, [0.9, 0.5], [0.0; 2], 0.05);
+        assert!(felt(pulled, [0.0, 0.0], 0), "a resistance from the start: nothing to cross");
+        let mut bump = [0; 10];
+        bump[7] = 6;
+        let notch = [Effect::Off, Effect::MultiFeedback(bump)];
+        let mut feel = TriggerFeel::default();
+        let mut r2 = |pull: f32, dt: f32| feel.update(notch, [0.0, pull], [0.0; 2], dt);
+        r2(0.5, 0.01);
+        assert!(felt(r2(0.75, 0.01), [0.0, 0.675], 1), "onto the bump");
+        assert!(felt(r2(0.85, 0.05), [0.0, 0.0], 0), "off it, further");
+        assert!(felt(r2(0.75, 0.05), [0.0, 0.675], 1), "onto it, back");
+        assert!(felt(r2(0.2, 0.05), [0.0, 0.0], 0), "off it, back");
+        assert!(felt(r2(0.95, 0.05), [0.0, 0.675], 1), "over it at once");
+    }
+
+    #[test]
+    fn a_trigger_vibrates_its_grip_with_a_finger_on_it() {
+        let mut feel = TriggerFeel::default();
+        let mut read = |effects, pulls| feel.update(effects, pulls, [0.0; 2], 0.01);
+        let from_three = Effect::Vibration { position: 3, amplitude: 8, frequency: 30 };
+        let vibration = [from_three, Effect::Off];
+        assert!(felt(read(vibration, [0.2, 0.0]), [0.0, 0.0], 0), "before its position");
+        assert!(felt(read(vibration, [0.5, 0.0]), [0.5, 0.0], 0));
+        let mut amplitudes = [0, 0, 0, 0, 4, 4, 8, 8, 8, 8];
+        let zones = [Effect::Off, Effect::MultiVibration { frequency: 20, amplitudes }];
+        assert!(felt(read(zones, [0.0, 0.45]), [0.0, 0.25], 0));
+        assert!(felt(read(zones, [0.0, 1.0]), [0.0, 0.5], 0));
+        amplitudes[0] = 8;
+        let rest = [Effect::Vibration { position: 0, amplitude: 8, frequency: 30 }, Effect::Off];
+        let zones = [Effect::Off, Effect::MultiVibration { frequency: 20, amplitudes }];
+        assert!(felt(read(rest, [0.02, 0.0]), [0.0, 0.0], 0), "no finger on it");
+        assert!(felt(read(zones, [0.0, 0.03]), [0.0, 0.0], 0), "no finger on it");
+    }
+
+    #[test]
+    fn the_games_trigger_motors_rumble_their_own_grips() {
+        let mut feel = TriggerFeel::default();
+        let off = [Effect::Off; 2];
+        assert!(felt(feel.update(off, [0.0, 1.0], [0.0, 0.5], 0.01), [0.0, 0.35], 0));
+        assert!(felt(feel.update(off, [0.0; 2], [1.0, f32::NAN], 0.01), [0.7, 0.0], 0));
+        let vibration = [Effect::Vibration { position: 0, amplitude: 8, frequency: 30 }; 2];
+        let both = feel.update(vibration, [0.5, 0.5], [1.0, 0.2], 0.01);
+        assert!(felt(both, [0.7, 0.5], 0), "the stronger of an effect and a motor");
+    }
+
+    #[test]
+    fn a_resistance_starts_where_the_title_put_it() {
+        assert_eq!(resistance_start(Effect::Off), None);
+        assert_eq!(resistance_start(Effect::Feedback { position: 7, strength: 6 }), Some(0.7));
+        assert_eq!(resistance_start(Effect::Feedback { position: 7, strength: 0 }), None);
+        let from_start = Effect::Feedback { position: 0, strength: 8 };
+        assert_eq!(resistance_start(from_start), None, "from the start");
+        assert_eq!(resistance_start(Effect::Weapon { start: 2, end: 5, strength: 8 }), Some(0.2));
+        let slope = Effect::Slope { start: 3, end: 9, start_strength: 1, end_strength: 8 };
+        assert_eq!(resistance_start(slope), Some(0.3));
+        let mut bump = [0; 10];
+        bump[7] = 6;
+        bump[8] = 2;
+        assert_eq!(resistance_start(Effect::MultiFeedback(bump)), Some(0.7));
+        assert_eq!(resistance_start(Effect::MultiFeedback([0; 10])), None);
+        let vibration = Effect::Vibration { position: 3, amplitude: 8, frequency: 30 };
+        assert_eq!(resistance_start(vibration), None);
+    }
+
+    #[test]
+    fn in_a_vehicle_r2_near_the_notch_holds_at_it() {
+        let config = Config::default();
+        let mut mapper = Mapper::default();
+        let driving = Extras {
+            in_vehicle: true,
+            r2_notch: Some(0.7),
+            ..Default::default()
+        };
+        let r2 = |mapper: &mut Mapper, config: &Config, extras: &Extras, pull: f32| {
+            let state = &mut PadState {
+                right_trigger: pull,
+                ..Default::default()
+            };
+            mapper.map(config, extras, state, 0.01);
+            state.right_trigger
+        };
+        assert_eq!(r2(&mut mapper, &config, &driving, 0.67), 0.7);
+        assert_eq!(r2(&mut mapper, &config, &driving, 0.73), 0.7);
+        assert_eq!(r2(&mut mapper, &config, &driving, 0.6), 0.6);
+        assert_eq!(r2(&mut mapper, &config, &driving, 0.8), 0.8);
+        let walking = Extras { in_vehicle: false, ..driving };
+        assert_eq!(r2(&mut mapper, &config, &walking, 0.67), 0.67, "on foot it is left alone");
+        let no_notch = Extras { r2_notch: None, ..driving };
+        assert_eq!(r2(&mut mapper, &config, &no_notch, 0.67), 0.67);
+        let off = Config { trigger_hold: 0.0, ..Config::default() };
+        assert_eq!(r2(&mut mapper, &off, &driving, 0.69), 0.69, "steam_trigger_hold = 0: off");
+    }
+
+    #[test]
+    fn each_grip_takes_the_stronger_of_its_rumble_and_its_triggers_feel() {
+        let config = Config {
+            rumble_strength: 1.0,
+            rumble_mix: 0.0,
+            rumble_balance: 0.0,
+            ..Config::default()
+        };
+        assert_eq!(config.grips((0, 0), [0.0; 2], [0.5, 0.0], false), (32_768, 0));
+        let game = config.game_rumble(10_000, 20_000);
+        assert_eq!(
+            config.grips((10_000, 20_000), [0.0; 2], [0.5, 0.25], false),
+            (game.0.max(32_768), game.1.max(16_384))
+        );
+        let sounds = config.grip_rumble((0, 0), [0.5, 0.0]);
+        assert_eq!(
+            config.grips((0, 0), [0.5, 0.0], [0.0, 0.25], true),
+            (sounds.0, sounds.1.max(16_384))
+        );
+        let strong = Config { trigger_feel: 2.0, ..config };
+        assert_eq!(strong.grips((0, 0), [0.0; 2], [0.75, 0.25], false), (u16::MAX, 32_768));
+        let off = Config { trigger_feel: 0.0, ..config };
+        assert_eq!(off.grips((0, 0), [0.0; 2], [1.0, 1.0], false), (0, 0));
+        let leaning = Config { rumble_balance: -0.2, ..config };
+        let (left, right) = leaning.grips((0, 0), [0.0; 2], [0.5, 0.5], false);
+        assert!(left > right, "balanced as the rest of the rumble: {left} {right}");
+        let neither = Config { trigger_feel: 0.0, trigger_hold: 0.0, ..config };
+        assert!(!neither.wants_triggers());
     }
 }

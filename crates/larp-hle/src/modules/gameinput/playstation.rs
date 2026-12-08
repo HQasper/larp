@@ -171,6 +171,47 @@ pub(super) fn env_flag(name: &str) -> bool {
 /// threads when pads connect or disconnect after launch).
 static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set while a Steam Controller (2026) wants the title's trigger effects for
+/// its grips: the pad apply hook keeps them and the R2 vehicle notch runs
+/// even with no PlayStation pad (nothing is sent to a PlayStation pad for it).
+static STEAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The title's latest effect on L2 and R2, as it describes it, for a Steam
+/// Controller (2026); kept until the title sends another or releases it.
+static STEAM_EFFECTS: std::sync::Mutex<[super::ps5_trigger::Trigger; 2]> =
+    std::sync::Mutex::new([super::ps5_trigger::Trigger::Off; 2]);
+
+/// Turns keeping the title's trigger effects for a Steam Controller (2026)
+/// on or off; whether they can come at all (the pad apply hook is placed:
+/// not with `LARP_DS_TRIGGERS=0`, `LARP_DUALSENSE=0` or another build).
+pub(super) fn steam_controller_effects(on: bool) -> bool {
+    use std::sync::atomic::Ordering;
+    STEAM.store(on, Ordering::Release);
+    if !on {
+        *STEAM_EFFECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            [super::ps5_trigger::Trigger::Off; 2];
+    }
+    #[cfg(windows)]
+    {
+        sync_active_hooks();
+        ORIGINAL.load(Ordering::Acquire) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// The title's latest effect on L2 and R2, for a Steam Controller (2026).
+pub(super) fn steam_effects() -> [super::ps5_trigger::Trigger; 2] {
+    *STEAM_EFFECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the title's trigger effects are kept: for a PlayStation pad, or
+/// for a Steam Controller (2026).
+fn capturing() -> bool {
+    enabled() || STEAM.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Set when the process is exiting so every open pad sends a trigger release
 /// (`0x05`) and motor stop `(0, 0)` before termination.
 static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -221,7 +262,9 @@ pub(super) fn enabled() -> bool {
 #[cfg(windows)]
 fn sync_active_hooks() {
     let active = enabled();
-    larp_loader::vehicle_notch::set_active(active);
+    // The R2 notch is a trigger effect, which a Steam Controller feels in
+    // its grips; the PS5 rumble curve is for a PlayStation pad's motors.
+    larp_loader::vehicle_notch::set_active(capturing());
     larp_loader::ps5_rumble::set_active(active);
 }
 
@@ -639,7 +682,7 @@ pub(super) fn install_hook() {
     // SAFETY: `base` is the mapped title image (`size` bytes) and title
     // code is not running yet.
     unsafe {
-        larp_loader::vehicle_notch::install(base, size, log, active);
+        larp_loader::vehicle_notch::install(base, size, log, active || capturing());
         larp_loader::ps5_rumble::install(base, size, active);
     }
 }
@@ -663,7 +706,7 @@ unsafe extern "system" fn apply_hook(
         unsafe { std::mem::transmute(original) };
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
-    if enabled()
+    if capturing()
         && !RELEASING.load(Ordering::Acquire)
         && let Some(base) = crate::runtime::main_image()
     {
@@ -704,6 +747,8 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
     let mut found = lock_triggers(&HOOKED);
+    let steam = STEAM.load(std::sync::atomic::Ordering::Acquire);
+    let mut steam_found = STEAM_EFFECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
@@ -745,14 +790,17 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             }
             continue;
         }
-        let slot = match target {
-            2 => &mut found.left,
-            3 => &mut found.right,
+        let (slot, side) = match target {
+            2 => (&mut found.left, 0),
+            3 => (&mut found.right, 1),
             _ => continue,
         };
         let Some(effect) = super::ps5_trigger::decode(ty, &values) else {
             continue;
         };
+        if steam {
+            steam_found[side] = effect;
+        }
         // A release is no effect: the pad loop sends the pad its release.
         let bytes = super::ps5_trigger::encode(effect);
         *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
