@@ -582,7 +582,7 @@ unsafe fn make_pad_group(base: usize, manager: usize) {
 }
 
 /// Whether the pad speaker plays the `Pad` group now.
-fn speaker_live() -> bool {
+pub(super) fn speaker_live() -> bool {
     ACTIVE.load(Ordering::Relaxed)
         && PLAYING.load(Ordering::Relaxed)
         && SPEAKER.load(Ordering::Relaxed)
