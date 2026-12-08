@@ -1092,7 +1092,7 @@ impl Thread<'_> {
                     self.haptic_stats.note_grips(grips);
                     grips
                 }
-                Some(_) => self.steam_config.rumble(pad.asked.0, pad.asked.1),
+                Some(_) => self.steam_config.game_rumble(pad.asked.0, pad.asked.1),
                 None => pad.asked,
             };
             if !rumble_due(pad.rumble, (low, high), asked[slot].is_some(), now) {

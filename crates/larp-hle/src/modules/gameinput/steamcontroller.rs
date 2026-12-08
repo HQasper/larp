@@ -257,6 +257,10 @@ pub(super) struct Config {
     /// the title sends it (its heavy motor in the left grip, its light one in
     /// the right), 1 the same in both grips.
     pub rumble_mix: f32,
+    /// Moves all of the grips' rumble toward one grip, for grips that feel
+    /// unequal: the left's speed times 1 - balance, the right's times
+    /// 1 + balance (-0.5 to 0.5; below 0 toward the left).
+    pub rumble_balance: f32,
     pub rumble_source: RumbleSource,
     /// The haptic sounds' rumble, times its usual (0 to 4), before
     /// `rumble_strength`: how strongly they come through next to the
@@ -343,7 +347,12 @@ impl Default for Config {
     /// but 0.6 and 0.7 times that while aiming felt no different from not
     /// aiming (the title's own slower turn while aiming seems to go with its
     /// narrower view, so on screen the speed looks about the same): 0.5, and
-    /// 0.4 times that while aiming.
+    /// 0.4 times that while aiming. From the eighth (the haptic sounds' sides
+    /// felt): the right grip felt stronger, most of all while just driving:
+    /// the title's rumble there is mostly its light motor, which a mix of 0.8
+    /// gave the right grip 60 % of, and its motors are not left and right
+    /// anyway. The rumble now goes the same to both grips (mix 1), and left
+    /// and right come from the haptic sounds alone.
     fn default() -> Self {
         Self {
             grips: [
@@ -363,7 +372,8 @@ impl Default for Config {
             trackpad_deadzone: 0.01,
             invert_y: false,
             rumble_strength: 0.8,
-            rumble_mix: 0.8,
+            rumble_mix: 1.0,
+            rumble_balance: 0.0,
             rumble_source: RumbleSource::Both,
             haptics_strength: 1.0,
             haptics_width: 2.0,
@@ -434,6 +444,7 @@ impl Config {
         take("steam_trackpad_deadzone", &mut |v| number(v, 0.0..=0.1, &mut config.trackpad_deadzone));
         take("steam_rumble_strength", &mut |v| number(v, 0.0..=2.0, &mut config.rumble_strength));
         take("steam_rumble_mix", &mut |v| number(v, 0.0..=1.0, &mut config.rumble_mix));
+        take("steam_rumble_balance", &mut |v| number(v, -0.5..=0.5, &mut config.rumble_balance));
         take("steam_haptics_strength", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_strength));
         take("steam_haptics_width", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_width));
         take("steam_rumble_source", &mut |v| {
@@ -506,14 +517,14 @@ impl Config {
             RumbleSource::Game | RumbleSource::Both => self.rumble(game.0, game.1),
         };
         if self.rumble_source == RumbleSource::Game {
-            return game;
+            return self.balance(game);
         }
         let haptics = self.haptics_strength.clamp(0.0, 4.0);
         let [left, right] =
             haptic.map(|h| if h.is_finite() { (h * haptics).max(0.0) } else { 0.0 });
         let loud = left.max(right);
         if loud <= 0.0 {
-            return game;
+            return self.balance(game);
         }
         let full = f32::from(u16::MAX);
         // The quieter side's share of the louder's speed.
@@ -531,7 +542,25 @@ impl Config {
             ((quieter, louder), (rumble_left * keep, rumble_right))
         };
         let speed = |speed: f32| speed.round().clamp(0.0, full) as u16;
-        (speed(rumble_left.max(sound_left)), speed(rumble_right.max(sound_right)))
+        self.balance((speed(rumble_left.max(sound_left)), speed(rumble_right.max(sound_right))))
+    }
+
+    /// The title's rumble alone in the grips ([`Self::rumble`]), balanced.
+    pub(super) fn game_rumble(&self, low: u16, high: u16) -> (u16, u16) {
+        self.balance(self.rumble(low, high))
+    }
+
+    /// The grips' speeds (left, right) moved toward one grip as
+    /// `rumble_balance` says; past full stays full.
+    fn balance(&self, (left, right): (u16, u16)) -> (u16, u16) {
+        let balance = self.rumble_balance.clamp(-0.5, 0.5);
+        if balance == 0.0 {
+            return (left, right);
+        }
+        let side = |speed: u16, by: f32| {
+            (f32::from(speed) * by).round().clamp(0.0, f32::from(u16::MAX)) as u16
+        };
+        (side(left, 1.0 - balance), side(right, 1.0 + balance))
     }
 
     /// Whether the grips want the title's haptic sounds.
@@ -806,6 +835,7 @@ mod tests {
             ("steam_invert_y", "1"),
             ("steam_rumble_strength", "0.5"),
             ("steam_rumble_mix", "1.5"),
+            ("steam_rumble_balance", "-0.2"),
             ("steam_reader", "steam_input"),
             ("steam_rumble_source", "Haptics"),
             ("steam_haptics_strength", "1.5"),
@@ -824,7 +854,8 @@ mod tests {
         assert_eq!(config.trackpad_deadzone, 0.03);
         assert!(config.invert_y);
         assert_eq!(config.rumble_strength, 0.5);
-        assert_eq!(config.rumble_mix, 0.8, "out of range keeps the default");
+        assert_eq!(config.rumble_mix, 1.0, "out of range keeps the default");
+        assert_eq!(config.rumble_balance, -0.2);
         assert_eq!(config.reader, Reader::Steam);
         assert_eq!(config.rumble_source, RumbleSource::Haptics);
         assert_eq!(config.haptics_strength, 1.5);
@@ -1030,10 +1061,12 @@ mod tests {
     fn the_rumble_is_spread_over_both_grips_and_softened() {
         const FULL: u16 = u16::MAX;
         let config = Config::default();
-        // The light motor alone (most of the title's rumble): felt in both
-        // grips, more in the right, softer than before.
+        // The light motor alone (most of the title's rumble): the same in
+        // both grips, softer than the title sends it (left and right come
+        // from the haptic sounds, not the title's two motors).
         let (left, right) = config.rumble(0, FULL);
-        assert_eq!((left, right), (20_971, 31_457));
+        assert_eq!((left, right), (26_214, 26_214));
+        assert_eq!(config.game_rumble(0, FULL), (26_214, 26_214), "no balance by default");
         // Both motors full: both grips at the strength.
         assert_eq!(config.rumble(FULL, FULL), (52_428, 52_428));
         // Silence stays silence.
@@ -1140,6 +1173,36 @@ mod tests {
         };
         assert_eq!(game.grip_rumble((10_000, 20_000), [1.0, 0.0]), (10_000, 20_000));
         assert!(!game.wants_haptics());
+    }
+
+    #[test]
+    fn the_balance_moves_all_of_the_rumble_toward_one_grip() {
+        const FULL: u16 = u16::MAX;
+        let even = Config {
+            rumble_strength: 1.0,
+            ..Config::default()
+        };
+        assert_eq!(even.rumble_mix, 1.0);
+        // Toward the left: the left grip stronger, the right weaker, past
+        // full stays full; the same for the title's rumble and the sounds.
+        let left = Config {
+            rumble_balance: -0.2,
+            ..even
+        };
+        assert_eq!(left.game_rumble(20_000, 20_000), (24_000, 16_000));
+        assert_eq!(left.game_rumble(FULL, FULL), (FULL, 52_428));
+        assert_eq!(left.grip_rumble((0, 0), [0.5, 0.5]), (39_322, 26_214));
+        let only_game = Config {
+            rumble_source: RumbleSource::Game,
+            ..left
+        };
+        assert_eq!(only_game.grip_rumble((20_000, 20_000), [1.0, 1.0]), (24_000, 16_000));
+        // Toward the right.
+        let right = Config {
+            rumble_balance: 0.5,
+            ..even
+        };
+        assert_eq!(right.game_rumble(20_000, 20_000), (10_000, 30_000));
     }
 
     #[test]
