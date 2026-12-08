@@ -152,6 +152,81 @@ pub(super) enum RumbleSource {
     Both,
 }
 
+/// What the title's haptic sounds and the grips did, for `play.log`: whether
+/// the sounds are panned between left and right at all, and whether the
+/// grips were.
+#[derive(Debug, Default)]
+pub(super) struct HapticStats {
+    /// Readings with a sound past the floor, and of those, the ones with
+    /// one side at least twice the other.
+    sounding: u32,
+    one_sided: u32,
+    sum: [f32; 2],
+    max: [f32; 2],
+    /// Readings with the grips rumbling, and of those, the ones with one
+    /// grip a quarter of full or more above the other.
+    rumbling: u32,
+    apart: u32,
+}
+
+impl HapticStats {
+    /// Each side's loudest sample of a reading.
+    pub(super) fn note_peaks(&mut self, peaks: [f32; 2]) {
+        let peaks = peaks.map(|p| if p.is_finite() { p.abs() } else { 0.0 });
+        let (low, high) = (peaks[0].min(peaks[1]), peaks[0].max(peaks[1]));
+        if high <= HAPTIC_FLOOR {
+            return;
+        }
+        self.sounding += 1;
+        if high >= 2.0 * low {
+            self.one_sided += 1;
+        }
+        for side in 0..2 {
+            self.sum[side] += peaks[side];
+            self.max[side] = self.max[side].max(peaks[side]);
+        }
+    }
+
+    /// The grips' speeds of a reading.
+    pub(super) fn note_grips(&mut self, speeds: (u16, u16)) {
+        if speeds == (0, 0) {
+            return;
+        }
+        self.rumbling += 1;
+        if speeds.0.abs_diff(speeds.1) >= 16_384 {
+            self.apart += 1;
+        }
+    }
+
+    /// What was noted, said in a line, and a fresh start; none when nothing
+    /// sounded or rumbled.
+    pub(super) fn take(&mut self) -> Option<String> {
+        let seen = std::mem::take(self);
+        if seen.sounding == 0 && seen.rumbling == 0 {
+            return None;
+        }
+        let percent = |part: u32, of: u32| {
+            if of == 0 { 0.0 } else { 100.0 * part as f32 / of as f32 }
+        };
+        let mean = |side: usize| {
+            if seen.sounding == 0 { 0.0 } else { seen.sum[side] / seen.sounding as f32 }
+        };
+        Some(format!(
+            "{} readings with sound, one side at least twice the other in {:.0} % of them; \
+             left mean {:.3} max {:.3}, right mean {:.3} max {:.3}; \
+             {} readings with the grips rumbling, one grip a quarter of full above the other in {:.0} % of them",
+            seen.sounding,
+            percent(seen.one_sided, seen.sounding),
+            mean(0),
+            seen.max[0],
+            mean(1),
+            seen.max[1],
+            seen.rumbling,
+            percent(seen.apart, seen.rumbling),
+        ))
+    }
+}
+
 /// The `steam_*` settings of `controls.ini`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Config {
@@ -187,6 +262,11 @@ pub(super) struct Config {
     /// `rumble_strength`: how strongly they come through next to the
     /// title's rumble.
     pub haptics_strength: f32,
+    /// How far apart the grips are when a haptic sound is louder on one
+    /// side: the quieter grip gets the louder's speed times (quieter side /
+    /// louder side) to this power. 1 as the title pans the sound, 0 the same
+    /// in both grips, 2 (default) the quieter side clearly weaker.
+    pub haptics_width: f32,
     pub reader: Reader,
 }
 
@@ -216,7 +296,9 @@ pub(super) struct HapticRumble {
 
 impl HapticRumble {
     /// Takes each side's loudest sample since the last call, `dt` seconds
-    /// ago, and gives each grip's speed (0 to 1) before the strengths.
+    /// ago, and gives each grip's speed before the strengths: 0 to 1, more
+    /// past full (kept, so [`Config::grip_rumble`] still sees which side is
+    /// louder when both are past full).
     pub(super) fn update(&mut self, peaks: [f32; 2], dt: f32) -> [f32; 2] {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let mut speeds = [0.0; 2];
@@ -232,7 +314,7 @@ impl HapticRumble {
                 *level = peak;
                 *quiet = 0.0;
             }
-            speeds[side] = ((*level - HAPTIC_FLOOR) / (HAPTIC_FULL - HAPTIC_FLOOR)).clamp(0.0, 1.0);
+            speeds[side] = ((*level - HAPTIC_FLOOR) / (HAPTIC_FULL - HAPTIC_FLOOR)).max(0.0);
         }
         speeds
     }
@@ -284,6 +366,7 @@ impl Default for Config {
             rumble_mix: 0.8,
             rumble_source: RumbleSource::Both,
             haptics_strength: 1.0,
+            haptics_width: 2.0,
             reader: Reader::Larp,
         }
     }
@@ -352,6 +435,7 @@ impl Config {
         take("steam_rumble_strength", &mut |v| number(v, 0.0..=2.0, &mut config.rumble_strength));
         take("steam_rumble_mix", &mut |v| number(v, 0.0..=1.0, &mut config.rumble_mix));
         take("steam_haptics_strength", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_strength));
+        take("steam_haptics_width", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_width));
         take("steam_rumble_source", &mut |v| {
             config.rumble_source = match v.trim().to_ascii_lowercase().as_str() {
                 "game" | "rumble" => RumbleSource::Game,
@@ -406,9 +490,16 @@ impl Config {
 
     /// The left and right grips' speeds for the title's rumble `game` (its
     /// heavy and light motors' speeds) and its haptic sounds `haptic` (each
-    /// grip's speed from [`HapticRumble`]), as `rumble_source` says. Taking
-    /// the stronger of the two rather than their sum, a jolt both carry is
-    /// not felt twice as hard.
+    /// side's speed from [`HapticRumble`]), as `rumble_source` says.
+    ///
+    /// The haptic sound's louder side sets its louder grip; the quieter grip
+    /// gets that speed times the sides' ratio to the power `haptics_width`,
+    /// so a sound panned to one side is felt there. The title's rumble, near
+    /// the same in both grips, would cover that: while a sound is panned,
+    /// its quieter side's rumble is cut the same way, as far as the sound
+    /// outweighs the rumble. Each grip then takes the stronger of the sound
+    /// and the rumble, not their sum, so a jolt both carry is not felt twice
+    /// as hard. A sound the same on both sides leaves the rumble as it is.
     pub(super) fn grip_rumble(&self, game: (u16, u16), haptic: [f32; 2]) -> (u16, u16) {
         let game = match self.rumble_source {
             RumbleSource::Haptics => (0, 0),
@@ -417,13 +508,30 @@ impl Config {
         if self.rumble_source == RumbleSource::Game {
             return game;
         }
-        let strength = self.rumble_strength.clamp(0.0, 2.0);
-        let full = f32::from(u16::MAX);
         let haptics = self.haptics_strength.clamp(0.0, 4.0);
-        let sound = |speed: f32| {
-            ((speed * haptics).clamp(0.0, 1.0) * strength * full).round().min(full) as u16
+        let [left, right] =
+            haptic.map(|h| if h.is_finite() { (h * haptics).max(0.0) } else { 0.0 });
+        let loud = left.max(right);
+        if loud <= 0.0 {
+            return game;
+        }
+        let full = f32::from(u16::MAX);
+        // The quieter side's share of the louder's speed.
+        let share = (left.min(right) / loud).powf(self.haptics_width.clamp(0.0, 4.0));
+        let louder = loud.min(1.0) * self.rumble_strength.clamp(0.0, 2.0) * full;
+        let quieter = louder * share;
+        // How much of the rumble's quieter side stays: all of it for a sound
+        // the same on both sides or far weaker than the rumble.
+        let (rumble_left, rumble_right) = (f32::from(game.0), f32::from(game.1));
+        let pull = (louder / rumble_left.max(rumble_right)).min(1.0);
+        let keep = 1.0 - pull * (1.0 - share);
+        let ((sound_left, sound_right), (rumble_left, rumble_right)) = if left >= right {
+            ((louder, quieter), (rumble_left, rumble_right * keep))
+        } else {
+            ((quieter, louder), (rumble_left * keep, rumble_right))
         };
-        (game.0.max(sound(haptic[0])), game.1.max(sound(haptic[1])))
+        let speed = |speed: f32| speed.round().clamp(0.0, full) as u16;
+        (speed(rumble_left.max(sound_left)), speed(rumble_right.max(sound_right)))
     }
 
     /// Whether the grips want the title's haptic sounds.
@@ -701,6 +809,7 @@ mod tests {
             ("steam_reader", "steam_input"),
             ("steam_rumble_source", "Haptics"),
             ("steam_haptics_strength", "1.5"),
+            ("steam_haptics_width", "3"),
         ]));
         assert_eq!(config.grips[0], Binding::buttons(X));
         assert!(config.grips[1].right_trigger);
@@ -719,6 +828,7 @@ mod tests {
         assert_eq!(config.reader, Reader::Steam);
         assert_eq!(config.rumble_source, RumbleSource::Haptics);
         assert_eq!(config.haptics_strength, 1.5);
+        assert_eq!(config.haptics_width, 3.0);
         assert_eq!(
             refused,
             ["steam_l5 = jump", "steam_trackpad_sensitivity = 99", "steam_rumble_mix = 1.5"]
@@ -971,9 +1081,10 @@ mod tests {
         let mut haptic = HapticRumble::default();
         let half = haptic.update([0.0, 0.255], 0.001);
         assert!(half[0] == 0.0 && (half[1] - 0.5).abs() < 1e-3, "{half:?}");
-        // A louder peak raises the level at once, past full stays full;
-        // a broken sample counts as silence.
-        assert_eq!(haptic.update([0.9, f32::NAN], 0.001)[0], 1.0);
+        // A louder peak raises the level at once, past full kept past full
+        // (the grips stop at full); a broken sample counts as silence.
+        let past = haptic.update([0.9, f32::NAN], 0.001)[0];
+        assert!((past - 0.89 / 0.49).abs() < 1e-4, "{past}");
         assert_eq!(HapticRumble::default().update([f32::INFINITY, f32::NAN], 0.001), [0.0, 0.0]);
     }
 
@@ -1002,25 +1113,20 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(both.rumble_source, RumbleSource::Both);
+        assert_eq!(both.haptics_width, 2.0);
         // No haptic sound: the title's rumble as before.
         assert_eq!(both.grip_rumble((10_000, 20_000), [0.0, 0.0]), both.rumble(10_000, 20_000));
-        // A haptic sound on the left over a weaker rumble: the left grip follows the sound.
-        assert_eq!(both.grip_rumble((10_000, 20_000), [0.5, 0.0]), (32_768, 20_000));
+        // A sound the same on both sides: each grip the stronger of it and
+        // the rumble, the rumble left as it is.
+        assert_eq!(both.grip_rumble((10_000, 40_000), [0.5, 0.5]), (32_768, 40_000));
         // A rumble stronger than the sound wins: not added, so not felt twice.
-        assert_eq!(both.grip_rumble((FULL, 0), [0.5, 0.0]), (FULL, 0));
+        assert_eq!(both.grip_rumble((FULL, FULL), [0.5, 0.5]), (FULL, FULL));
         // The strength scales the sounds too.
         let soft = Config {
             rumble_strength: 0.5,
             ..both
         };
-        assert_eq!(soft.grip_rumble((0, 0), [1.0, 0.5]), (32_768, 16_384));
-        // The haptic strength scales the sounds alone, and stops at full.
-        let loud = Config {
-            haptics_strength: 2.0,
-            ..both
-        };
-        assert_eq!(loud.grip_rumble((10_000, 20_000), [0.25, 0.75]), (32_768, u16::MAX));
-        assert_eq!(loud.rumble(10_000, 20_000), both.rumble(10_000, 20_000));
+        assert_eq!(soft.grip_rumble((0, 0), [1.0, 1.0]), (32_768, 32_768));
         // haptics: the title's rumble left out; game: the sounds left out.
         let haptics = Config {
             rumble_source: RumbleSource::Haptics,
@@ -1032,8 +1138,81 @@ mod tests {
             rumble_source: RumbleSource::Game,
             ..both
         };
-        assert_eq!(game.grip_rumble((10_000, 20_000), [1.0, 1.0]), (10_000, 20_000));
+        assert_eq!(game.grip_rumble((10_000, 20_000), [1.0, 0.0]), (10_000, 20_000));
         assert!(!game.wants_haptics());
+    }
+
+    #[test]
+    fn a_haptic_sound_panned_to_one_side_is_felt_on_that_side() {
+        const FULL: u16 = u16::MAX;
+        let sounds = Config {
+            rumble_source: RumbleSource::Haptics,
+            rumble_strength: 1.0,
+            ..Config::default()
+        };
+        // Left twice the right: the right grip at a quarter (width 2), at a
+        // half as the title pans it (width 1), the same as the left (width 0).
+        assert_eq!(sounds.grip_rumble((0, 0), [0.5, 0.25]), (32_768, 8_192));
+        let as_panned = Config { haptics_width: 1.0, ..sounds };
+        assert_eq!(as_panned.grip_rumble((0, 0), [0.5, 0.25]), (32_768, 16_384));
+        let even = Config { haptics_width: 0.0, ..sounds };
+        assert_eq!(even.grip_rumble((0, 0), [0.5, 0.25]), (32_768, 32_768));
+        // Both sides past full still differ: the louder at full, the other less.
+        let (left, right) = sounds.grip_rumble((0, 0), [1.8, 1.2]);
+        assert_eq!(left, FULL);
+        assert!(right.abs_diff(29_127) <= 1, "{right}");
+        // The haptic strength scales the sounds alone.
+        let loud = Config { haptics_strength: 2.0, ..sounds };
+        assert_eq!(loud.grip_rumble((0, 0), [0.5, 0.25]), (FULL, 16_384));
+        assert_eq!(loud.rumble(10_000, 20_000), sounds.rumble(10_000, 20_000));
+    }
+
+    #[test]
+    fn a_panned_haptic_sound_pulls_the_games_rumble_to_its_side() {
+        const FULL: u16 = u16::MAX;
+        let both = Config {
+            rumble_strength: 1.0,
+            rumble_mix: 0.0,
+            ..Config::default()
+        };
+        // A sound on the left alone, stronger than the rumble: the rumble's
+        // right side goes, the left grip follows the sound.
+        assert_eq!(both.grip_rumble((10_000, 20_000), [0.5, 0.0]), (32_768, 0));
+        // A sound on the right a quarter as strong as a full rumble: the
+        // rumble's left side keeps three quarters.
+        assert_eq!(both.grip_rumble((FULL, FULL), [0.0, 0.25]), (49_151, FULL));
+        // Left twice the right, as strong as the rumble: the rumble's right
+        // side down to the sound's right (a quarter of the left).
+        assert_eq!(both.grip_rumble((32_768, 32_768), [0.5, 0.25]), (32_768, 8_192));
+    }
+
+    #[test]
+    fn the_log_says_how_far_the_sounds_and_the_grips_were_apart() {
+        let mut stats = HapticStats::default();
+        assert_eq!(stats.take(), None, "nothing sounded or rumbled");
+        stats.note_peaks([0.0, 0.0]);
+        stats.note_peaks([0.005, 0.002]);
+        stats.note_grips((0, 0));
+        assert_eq!(stats.take(), None, "below the floor and still grips count as nothing");
+        stats.note_peaks([0.4, 0.4]);
+        stats.note_peaks([0.4, 0.1]);
+        stats.note_peaks([0.1, 0.3]);
+        stats.note_peaks([0.3, 0.2]);
+        stats.note_grips((30_000, 30_000));
+        stats.note_grips((30_000, 10_000));
+        let line = stats.take().expect("something sounded");
+        assert!(
+            line.starts_with("4 readings with sound, one side at least twice the other in 50 % of them;"),
+            "{line}"
+        );
+        assert!(line.contains("left mean 0.300 max 0.400, right mean 0.250 max 0.400;"), "{line}");
+        assert!(
+            line.ends_with(
+                "2 readings with the grips rumbling, one grip a quarter of full above the other in 50 % of them"
+            ),
+            "{line}"
+        );
+        assert_eq!(stats.take(), None, "taken: a fresh start");
     }
 
     #[test]

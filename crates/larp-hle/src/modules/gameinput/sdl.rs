@@ -43,7 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use larp_core::steampad::{self, Family};
 
-use super::steamcontroller::{self, Extras, HapticRumble, Mapper, Reader};
+use super::steamcontroller::{self, Extras, HapticRumble, HapticStats, Mapper, Reader};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, devices, haptics, host, lock,
@@ -67,6 +67,9 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 /// and only when one grip's moved by at least [`RUMBLE_STEP`].
 const RUMBLE_FOLLOW: Duration = Duration::from_millis(10);
 const RUMBLE_STEP: u16 = 1024;
+/// How often `play.log` says how far apart the haptic sounds and the grips
+/// were (when anything sounded or rumbled).
+const HAPTIC_REPORT: Duration = Duration::from_secs(30);
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 #[cfg(test)]
@@ -770,6 +773,9 @@ struct Thread<'a> {
     haptics_on: bool,
     haptics_taken: Instant,
     haptics_heard: bool,
+    /// For `play.log`: the sounds and the grips since `stats_since`.
+    haptic_stats: HapticStats,
+    stats_since: Instant,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -801,6 +807,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         haptics_on: false,
         haptics_taken: Instant::now(),
         haptics_heard: false,
+        haptic_stats: HapticStats::default(),
+        stats_since: Instant::now(),
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -1065,6 +1073,7 @@ impl Thread<'_> {
             }
             let dt = now.saturating_duration_since(self.haptics_taken).as_secs_f32();
             self.haptics_taken = now;
+            self.haptic_stats.note_peaks(peaks);
             (peaks, dt)
         } else {
             ([0.0; 2], 0.0)
@@ -1079,7 +1088,9 @@ impl Thread<'_> {
             let (low, high) = match &mut pad.steam {
                 Some(steam) if self.haptics_on => {
                     let haptic = steam.haptic.update(peaks, dt);
-                    self.steam_config.grip_rumble(pad.asked, haptic)
+                    let grips = self.steam_config.grip_rumble(pad.asked, haptic);
+                    self.haptic_stats.note_grips(grips);
+                    grips
                 }
                 Some(_) => self.steam_config.rumble(pad.asked.0, pad.asked.1),
                 None => pad.asked,
@@ -1106,6 +1117,12 @@ impl Thread<'_> {
                 );
             }
             pad.rumble = (!stop).then_some(((low, high), now));
+        }
+        if self.haptics_on && now.saturating_duration_since(self.stats_since) >= HAPTIC_REPORT {
+            self.stats_since = now;
+            if let Some(seen) = self.haptic_stats.take() {
+                tracing::info!("host pads: haptic sounds, last 30 s: {seen}");
+            }
         }
     }
 
