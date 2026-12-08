@@ -347,12 +347,19 @@ impl Default for Config {
     /// but 0.6 and 0.7 times that while aiming felt no different from not
     /// aiming (the title's own slower turn while aiming seems to go with its
     /// narrower view, so on screen the speed looks about the same): 0.5, and
-    /// 0.4 times that while aiming. From the eighth (the haptic sounds' sides
+    /// 0.4 times that while aiming. From test D4 (the haptic sounds' sides
     /// felt): the right grip felt stronger, most of all while just driving:
     /// the title's rumble there is mostly its light motor, which a mix of 0.8
     /// gave the right grip 60 % of, and its motors are not left and right
     /// anyway. The rumble now goes the same to both grips (mix 1), and left
-    /// and right come from the haptic sounds alone.
+    /// and right come from the haptic sounds alone. From test D5: with the
+    /// same speed sent to both grips (the haptic sounds a touch louder on the
+    /// left, if anything), the left grip still felt a little weaker. SDL's
+    /// Steam Deck driver gives the left side's rumble 2 dB more gain than the
+    /// right for the same speeds; its Steam Controller (2026) driver gives
+    /// both 0, and SDL 3.4 lets no one else set it. A balance of -0.1 (the
+    /// left 1.1 times, the right 0.9 times, about 1.7 dB apart) does much
+    /// the same.
     fn default() -> Self {
         Self {
             grips: [
@@ -373,7 +380,7 @@ impl Default for Config {
             invert_y: false,
             rumble_strength: 0.8,
             rumble_mix: 1.0,
-            rumble_balance: 0.0,
+            rumble_balance: -0.1,
             rumble_source: RumbleSource::Both,
             haptics_strength: 1.0,
             haptics_width: 2.0,
@@ -815,6 +822,7 @@ mod tests {
         assert_eq!(config.gyro, Gyro::Aim, "the gyro aims while aiming only");
         assert_eq!(config.reader, Reader::Larp, "larp reads the controller, Steam started or not");
         assert_eq!(config.rumble_source, RumbleSource::Both);
+        assert_eq!(config.rumble_balance, -0.1, "the left grip a little stronger");
         assert!(config.turns_camera());
     }
 
@@ -1066,7 +1074,8 @@ mod tests {
         // from the haptic sounds, not the title's two motors).
         let (left, right) = config.rumble(0, FULL);
         assert_eq!((left, right), (26_214, 26_214));
-        assert_eq!(config.game_rumble(0, FULL), (26_214, 26_214), "no balance by default");
+        // In the grips, a little toward the left by default (rumble_balance).
+        assert_eq!(config.game_rumble(0, FULL), (28_835, 23_593));
         // Both motors full: both grips at the strength.
         assert_eq!(config.rumble(FULL, FULL), (52_428, 52_428));
         // Silence stays silence.
@@ -1143,6 +1152,7 @@ mod tests {
         let both = Config {
             rumble_strength: 1.0,
             rumble_mix: 0.0,
+            rumble_balance: 0.0,
             ..Config::default()
         };
         assert_eq!(both.rumble_source, RumbleSource::Both);
@@ -1180,6 +1190,7 @@ mod tests {
         const FULL: u16 = u16::MAX;
         let even = Config {
             rumble_strength: 1.0,
+            rumble_balance: 0.0,
             ..Config::default()
         };
         assert_eq!(even.rumble_mix, 1.0);
@@ -1211,6 +1222,7 @@ mod tests {
         let sounds = Config {
             rumble_source: RumbleSource::Haptics,
             rumble_strength: 1.0,
+            rumble_balance: 0.0,
             ..Config::default()
         };
         // Left twice the right: the right grip at a quarter (width 2), at a
@@ -1236,6 +1248,7 @@ mod tests {
         let both = Config {
             rumble_strength: 1.0,
             rumble_mix: 0.0,
+            rumble_balance: 0.0,
             ..Config::default()
         };
         // A sound on the left alone, stronger than the rumble: the rumble's
