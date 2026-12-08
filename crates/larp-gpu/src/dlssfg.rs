@@ -61,6 +61,12 @@
 //!   waited for, and the presenting side, the feature, our pictures and
 //!   input copies are released; the title's presents go the plain way, as
 //!   in a run that never had frame generation;
+//! - held off ([`held_off`]: a cutscene, with a count still asked for): the
+//!   title's presents go the plain way as when off, but the presenting
+//!   side is kept with its feature and pictures, nothing is waited for,
+//!   and when it is given back they are taken up again, the next
+//!   evaluation starting anew; a feature made again cost a frame of about
+//!   200 ms at every cutscene's end. Turned off meanwhile, all of it goes;
 //! - from one count to another: the feature stays, since the count is
 //!   given to it with each evaluation (`DLSSG.MultiFrameCount`), not at its
 //!   making; our pictures are made again for the new count and its next
@@ -2140,6 +2146,34 @@ mod give_up_tests {
     }
 }
 
+/// The presenting side, with its feature and pictures, kept while frame
+/// generation is only held off ([`held_off`], a cutscene), so that being
+/// given back makes nothing anew: making the feature again took about
+/// 200 ms, a frame of that length at every cutscene's end. Never held
+/// while [`PRESENTING`] is taken, and never taken while it is held.
+static PARKED: Mutex<Option<Presenting>> = Mutex::new(None);
+/// Whether [`PARKED`] holds one (read at every present while off).
+static PARKED_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Whether going off keeps the presenting side ([`PARKED`]): only when it
+/// is held off though a count is asked for. Off asked by the player (or
+/// nothing asked) releases everything, as before.
+fn parks(held_off: bool, asked: u32) -> bool {
+    held_off && asked != 0
+}
+
+/// Lets go of the presenting side kept while held off, once its lists have
+/// run.
+fn release_parked() {
+    let kept = held(&PARKED).take();
+    PARKED_ANY.store(false, Relaxed);
+    if let Some(p) = kept {
+        p.wait();
+        drop(p);
+        tracing::info!("frame generation: off; the feature kept while held off is let go");
+    }
+}
+
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
     {
@@ -2166,17 +2200,35 @@ fn switch(
         return current;
     }
     if wanted == 0 {
+        let park = parks(held_off(), ASKED.load(Relaxed));
         if let Some(mut p) = presenting.take() {
             // The last frame's own picture before the caller presents this
-            // one; then nothing of ours runs when all of it is released.
+            // one.
             p.catch_up(host);
-            p.wait();
-            p.land();
+            if park {
+                // Only held off: kept, feature and pictures with it, for
+                // when it is given back. Our lists still running are left
+                // to run; nothing is waited for or made again.
+                p.land();
+                p.anew = true;
+                p.earlier = None;
+                p.last = None;
+                *held(&PARKED) = Some(p);
+                PARKED_ANY.store(true, Relaxed);
+            } else {
+                // Then nothing of ours runs when all of it is released.
+                p.wait();
+                p.land();
+            }
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
-        tracing::info!("frame generation: off; the title's frames are presented as they are");
+        if park {
+            tracing::info!("frame generation: held off; the title's frames are presented as they are, the feature is kept");
+        } else {
+            tracing::info!("frame generation: off; the title's frames are presented as they are");
+        }
         return 0;
     }
     match presenting {
@@ -2188,9 +2240,27 @@ fn switch(
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
-            let Some(made) = Presenting::new(host, swap_chain, window) else {
-                give_up(generator, format_args!("no fence"), || None);
-                return 0;
+            // The presenting side kept while held off, if any: its feature
+            // and pictures are taken up again where they still fit.
+            let kept = held(&PARKED).take();
+            PARKED_ANY.store(false, Relaxed);
+            let made = match kept {
+                Some(mut p) => {
+                    p.anew = true;
+                    p.earlier = None;
+                    p.failures = 0;
+                    p.swap_chain = swap_chain.clone();
+                    p.window = window;
+                    tracing::info!("frame generation: given back; the kept feature is taken up again");
+                    p
+                }
+                None => {
+                    let Some(made) = Presenting::new(host, swap_chain, window) else {
+                        give_up(generator, format_args!("no fence"), || None);
+                        return 0;
+                    };
+                    made
+                }
             };
             *presenting = Some(made);
             static PACER: Once = Once::new();
@@ -2234,7 +2304,11 @@ pub(crate) fn present(
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
-        // Off, and nothing of ours is left.
+        // Off. A presenting side kept while held off goes once it is no
+        // longer only held off (the player turned it off meanwhile).
+        if PARKED_ANY.load(Relaxed) && !parks(held_off(), ASKED.load(Relaxed)) {
+            release_parked();
+        }
         return false;
     }
     let mut presenting = held(&PRESENTING);
@@ -3156,6 +3230,23 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::parks;
+
+    /// Held off with a count asked for (a cutscene): the presenting side and
+    /// its feature are kept, so being given back makes nothing again. Off
+    /// asked by the player, or nothing asked, releases everything.
+    #[test]
+    fn only_a_hold_keeps_the_feature() {
+        assert!(parks(true, 1));
+        assert!(parks(true, 5));
+        assert!(!parks(true, 0));
+        assert!(!parks(false, 0));
+        assert!(!parks(false, 3));
     }
 }
 
