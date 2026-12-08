@@ -471,12 +471,13 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
+    // Virtual keys: F10, F7, F6, the arrows, Enter, Escape, Tab, Page Up,
+    // Page Down, Q and E (the tabs of the new look), Space and F (back to the
+    // default: the row, the tab).
+    const KEYS: [(u8, u32); 16] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
+        (0x75, menu::FRAME_GENERATION),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),

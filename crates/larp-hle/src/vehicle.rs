@@ -90,6 +90,9 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
 /// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The title image for [`camera`]: set for build 1.0.2.1 whatever the
+/// vehicle features asked for ([`BASE`] is only set when one is).
+static CAMERA_BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
@@ -196,6 +199,12 @@ pub fn keyboard_driving() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
+    // The camera reads ([`camera`]) are reads of `.data` only: kept for a
+    // known build whatever else is asked for (the cutscene option of frame
+    // generation can be changed in the menu at any time).
+    if blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        CAMERA_BASE.store(base, Ordering::Release);
+    }
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
@@ -426,6 +435,39 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
         } else {
             (false, "gameplay")
         }
+    }
+}
+
+/// Which of the title's camera directors renders the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Camera {
+    /// The gameplay director, or not known (out of play, unknown build).
+    Gameplay,
+    /// One of the cinematic directors (the cinematic camera button, the
+    /// title's cinematic shots).
+    Cinematic,
+    /// Another director: cutscenes and other scripted cameras.
+    Scripted,
+}
+
+/// Which camera director renders now (build 1.0.2.1, in play; else
+/// [`Camera::Gameplay`]). Reads `.data` globals only; any thread.
+pub fn camera() -> Camera {
+    let base = CAMERA_BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return Camera::Gameplay;
+    }
+    // SAFETY: `CAMERA_BASE` is set only for build 1.0.2.1; all director
+    // globals lie in `.data`.
+    camera_of(unsafe { cinematic_camera_active_in(base) }.1)
+}
+
+/// The camera for what [`cinematic_camera_active_in`] names.
+fn camera_of(director: &str) -> Camera {
+    match director {
+        "cinematic_1470" | "cinematic_1478" => Camera::Cinematic,
+        "non_gameplay" => Camera::Scripted,
+        _ => Camera::Gameplay,
     }
 }
 
@@ -776,6 +818,21 @@ mod tests {
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0x100);
             assert!(!cinematic_camera_active_in(base).0);
         }
+    }
+
+    #[test]
+    fn camera_kinds_follow_the_directors_named() {
+        assert_eq!(camera_of("gameplay"), Camera::Gameplay);
+        assert_eq!(camera_of("inactive"), Camera::Gameplay);
+        assert_eq!(camera_of("cinematic_1470"), Camera::Cinematic);
+        assert_eq!(camera_of("cinematic_1478"), Camera::Cinematic);
+        assert_eq!(camera_of("non_gameplay"), Camera::Scripted);
+    }
+
+    #[test]
+    fn camera_is_gameplay_without_a_known_build() {
+        // No image was installed in this test process.
+        assert_eq!(camera(), Camera::Gameplay);
     }
 
     #[test]

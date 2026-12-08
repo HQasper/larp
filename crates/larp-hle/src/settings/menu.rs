@@ -30,6 +30,9 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+/// Not the menu's: F6 switches frame generation off and back to the count
+/// it had, menu open or not.
+pub const FRAME_GENERATION: u32 = 0x1000;
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -486,6 +489,17 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     {
         // Its choices are off, on.
         change(s, o, Some(usize::from(!crate::firstperson::on())));
+        if s.menu.open {
+            show(s);
+        }
+    }
+    if pressed & FRAME_GENERATION != 0
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FrameGeneration)
+    {
+        static LAST_ON: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let (to, last_on) = frame_generation_switch(s.opts[o].wanted, LAST_ON.load(std::sync::atomic::Ordering::Relaxed));
+        LAST_ON.store(last_on, std::sync::atomic::Ordering::Relaxed);
+        change(s, o, to);
         if s.menu.open {
             show(s);
         }
@@ -989,6 +1003,17 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
+/// F6 on the `frame_generation` option (its choices: off, 2x, 3x, ...):
+/// from a count, off, kept as the count to go back to; from off or its
+/// default (off), the count it had last (2x at first). The pick, and the
+/// count kept.
+fn frame_generation_switch(now: Pick, last_on: usize) -> (Pick, usize) {
+    match now {
+        Some(i) if i > 0 => (Some(0), i),
+        _ => (Some(last_on.max(1)), last_on.max(1)),
+    }
+}
+
 pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
     let key = format!("setting.{}.label", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.label)
@@ -1392,6 +1417,22 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod frame_generation_key_tests {
+    use super::*;
+
+    #[test]
+    fn f6_switches_off_and_back_to_the_count_it_had() {
+        // 4x on: off, 4x kept.
+        assert_eq!(frame_generation_switch(Some(3), 1), (Some(0), 3));
+        // Off: back to 4x.
+        assert_eq!(frame_generation_switch(Some(0), 3), (Some(3), 3));
+        // Default (off) with nothing kept: 2x.
+        assert_eq!(frame_generation_switch(None, 1), (Some(1), 1));
+        assert_eq!(frame_generation_switch(None, 0), (Some(1), 1));
+    }
 }
 
 #[cfg(test)]
