@@ -56,6 +56,10 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// Frame generation held off while the title's camera is not its
+    /// gameplay camera (`larp_hle::fgcutscene`): 0 never, 1 in cutscenes
+    /// and other scripted cameras, 2 also under the cinematic camera.
+    FrameGenerationHold,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -108,6 +112,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerationHold => Some("on"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -135,6 +140,7 @@ impl Target {
             | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationHold
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -551,6 +557,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "frame_generation_cutscenes",
+        page: Page::Picture,
+        label: "Frame generation in cutscenes",
+        about: "Frame generation held off while the title's own camera is not its gameplay camera: in cutscenes and other scripted shots, and optionally under the cinematic camera too. It comes back on its own when play resumes; the Frame generation row keeps its value. F6 switches frame generation off and on by hand. Game build 1.0.2.1 only.",
+        target: Target::FrameGenerationHold,
+        choices: &[c("on", 0.0), c("off in cutscenes", 1.0), c("off in cutscenes and cinematic camera", 2.0)],
+        when: When::Now,
+        env: Some("LARP_FG_CUTSCENES"),
     },
     Setting {
         key: "reflex",

@@ -33,7 +33,7 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, FRAME_GENERATION, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open,
 };
 #[cfg(test)]
@@ -329,6 +329,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // 0 never, 1 in cutscenes, 2 also under the cinematic camera, or
+        // one of the option's own values.
+        Target::FrameGenerationHold => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            "2" => Some(2.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => {
             let key = output_size_alias(&text);
@@ -453,6 +461,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::FrameGenerationHold => crate::fgcutscene::set(crate::fgcutscene::Mode::of(value.unwrap_or(0.0))),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -514,6 +523,7 @@ fn ours_status(target: Target) -> String {
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::FrameGenerationHold => crate::fgcutscene::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
@@ -1098,6 +1108,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationHold
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -1152,6 +1163,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenerationHold
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv

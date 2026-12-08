@@ -300,6 +300,11 @@ pub fn ask_generator(which: Option<u32>) {
 pub fn status() -> String {
     let asked = asked();
     if asked == 0 {
+        if ASKED.load(Relaxed) != 0 {
+            return larp_core::i18n::lookup("status.fg_held_off")
+                .unwrap_or("Held off while the title's camera is not its gameplay camera.")
+                .to_owned();
+        }
         return String::new();
     }
     if let Some(said) = crate::slfg::status() {
@@ -347,8 +352,31 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
+/// What was asked for, or 0 while frame generation is held off
+/// ([`set_hold_source`]).
 fn asked() -> u32 {
+    if held_off() { 0 } else { ASKED.load(Relaxed) }
+}
+
+/// What says whether frame generation is held off now (`larp_hle`'s
+/// cutscene option): taken in place of what was asked for while it says
+/// so, with what was asked for kept for when it stops.
+static HOLD_SOURCE: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Sets what holds frame generation off, from any thread, once. It is
+/// called at each look at what was asked for (each present, the menu), so
+/// it must be cheap.
+pub fn set_hold_source(source: fn() -> bool) {
+    let _ = HOLD_SOURCE.set(source);
+}
+
+/// Whether frame generation is held off now, though it was asked for.
+pub fn held_off() -> bool {
+    HOLD_SOURCE.get().is_some_and(|held| held())
+}
+
+/// The count asked for, held off or not (the menu's F6 switch).
+pub fn asked_by_player() -> u32 {
     ASKED.load(Relaxed)
 }
 
