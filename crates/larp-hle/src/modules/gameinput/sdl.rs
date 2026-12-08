@@ -1132,6 +1132,7 @@ impl Thread<'_> {
         let effects =
             if self.triggers_on { playstation::steam_effects() } else { [Trigger::Off; 2] };
         let feel_on = self.steam_config.trigger_feel > 0.0;
+        let driving = crate::vehicle::seat() != crate::vehicle::Seat::None;
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
@@ -1147,7 +1148,9 @@ impl Thread<'_> {
                     let since = std::mem::replace(&mut steam.felt, now);
                     let felt = now.saturating_duration_since(since).as_secs_f32();
                     let pulls = [pad.state.left_trigger, pad.state.right_trigger];
-                    let (triggers, clicks) = steam.triggers.update(effects, pulls, levels, felt);
+                    self.haptic_stats.note_motors(levels, driving);
+                    let (triggers, clicks) =
+                        steam.triggers.update(effects, pulls, levels, driving, felt);
                     if !self.triggers_felt && feel_on && triggers != [0.0; 2] {
                         self.triggers_felt = true;
                         tracing::info!(
