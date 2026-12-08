@@ -153,6 +153,22 @@ pub(super) enum RumbleSource {
     Both,
 }
 
+/// What a Steam Controller (2026) does with the phone's sounds
+/// (`steam_phone`): the sounds the PS5 build plays on a DualSense's speaker
+/// (route 6: the phone's ring, its apps' sounds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PhoneMode {
+    /// The controller plays them instead of the TV, as a DualSense's speaker
+    /// does, as tones in its haptics (`tones::PhoneVoice`); when it cannot,
+    /// as [`Self::Buzz`].
+    Tones,
+    /// They stay on the TV, and the grips buzz while one plays as long as a
+    /// ring does ([`PhoneBuzz`]).
+    Buzz,
+    /// They stay on the TV.
+    Off,
+}
+
 /// What the title's haptic sounds and the grips did, for `play.log`: whether
 /// the sounds are panned between left and right at all, and whether the
 /// grips were.
@@ -178,6 +194,9 @@ pub(super) struct HapticStats {
     /// Phone sounds that ended, and the longest of them (seconds).
     phone: u32,
     longest_phone: f32,
+    /// The phone's tones played, and the loudest's gain (dB).
+    tones: u32,
+    loudest_tone: Option<i8>,
 }
 
 impl HapticStats {
@@ -231,6 +250,12 @@ impl HapticStats {
         self.longest_phone = self.longest_phone.max(seconds);
     }
 
+    /// A phone tone played at `gain_db`.
+    pub(super) fn note_tone(&mut self, gain_db: i8) {
+        self.tones += 1;
+        self.loudest_tone = Some(self.loudest_tone.map_or(gain_db, |loudest| loudest.max(gain_db)));
+    }
+
     /// What was noted, said in a line, and a fresh start; none when nothing
     /// sounded or rumbled.
     pub(super) fn take(&mut self) -> Option<String> {
@@ -240,6 +265,7 @@ impl HapticStats {
             && seen.clicks == 0
             && seen.motors == 0
             && seen.phone == 0
+            && seen.tones == 0
         {
             return None;
         }
@@ -254,7 +280,7 @@ impl HapticStats {
              left mean {:.3} max {:.3}, right mean {:.3} max {:.3}; \
              {} readings with the grips rumbling, one grip a quarter of full above the other in {:.0} % of them; \
              {} trigger clicks; trigger motors in {} readings, left max {:.2}, right max {:.2}; \
-             {} readings in a vehicle; {} phone sounds, the longest {:.1} s",
+             {} readings in a vehicle; {} phone sounds, the longest {:.1} s; {} phone tones{}",
             seen.sounding,
             percent(seen.one_sided, seen.sounding),
             mean(0),
@@ -270,6 +296,8 @@ impl HapticStats {
             seen.driving,
             seen.phone,
             seen.longest_phone,
+            seen.tones,
+            seen.loudest_tone.map(|gain| format!(", the loudest at {gain} dB")).unwrap_or_default(),
         ))
     }
 }
@@ -328,9 +356,10 @@ pub(super) struct Config {
     /// right there, so a steady pull holds a steady pace (0 to 0.15 of the
     /// pull; 0 off).
     pub trigger_hold: f32,
-    /// The grips' buzz while the phone rings (the sounds the PS5 build plays
-    /// on a DualSense's speaker), times its usual (0 to 2; 0 off).
-    pub phone_buzz: f32,
+    pub phone: PhoneMode,
+    /// The phone's tones' level, or the grips' buzz while it rings, times
+    /// its usual (0 to 2; 0 off).
+    pub phone_volume: f32,
     pub reader: Reader,
 }
 
@@ -446,7 +475,8 @@ impl Default for Config {
             haptics_width: 2.0,
             trigger_feel: 1.0,
             trigger_hold: 0.05,
-            phone_buzz: 1.0,
+            phone: PhoneMode::Tones,
+            phone_volume: 1.0,
             reader: Reader::Larp,
         }
     }
@@ -519,7 +549,16 @@ impl Config {
         take("steam_haptics_width", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_width));
         take("steam_trigger_feel", &mut |v| number(v, 0.0..=2.0, &mut config.trigger_feel));
         take("steam_trigger_hold", &mut |v| number(v, 0.0..=0.15, &mut config.trigger_hold));
-        take("steam_phone_buzz", &mut |v| number(v, 0.0..=2.0, &mut config.phone_buzz));
+        take("steam_phone_volume", &mut |v| number(v, 0.0..=2.0, &mut config.phone_volume));
+        take("steam_phone", &mut |v| {
+            config.phone = match v.trim().to_ascii_lowercase().as_str() {
+                "tones" | "tone" | "speaker" | "controller" => PhoneMode::Tones,
+                "buzz" | "vibrate" | "rumble" => PhoneMode::Buzz,
+                "off" | "none" | "0" | "tv" => PhoneMode::Off,
+                _ => return false,
+            };
+            true
+        });
         take("steam_rumble_source", &mut |v| {
             config.rumble_source = match v.trim().to_ascii_lowercase().as_str() {
                 "game" | "rumble" => RumbleSource::Game,
@@ -627,7 +666,7 @@ impl Config {
     /// sounds can be heard), its haptic sounds ([`Self::grip_rumble`]), and
     /// in each grip the strongest of that, its trigger's feel `triggers`
     /// ([`TriggerFeel`], 0 to 1) at `trigger_feel`, and the phone's buzz
-    /// `phone` ([`PhoneBuzz`], 0 to 1) at `phone_buzz`, each at
+    /// `phone` ([`PhoneBuzz`], 0 to 1) at `phone_volume`, each at
     /// `rumble_strength`.
     pub(super) fn grips(
         &self,
@@ -652,7 +691,7 @@ impl Config {
             }
         };
         let feel = self.trigger_feel.clamp(0.0, 2.0);
-        let buzz = speed(phone, self.phone_buzz.clamp(0.0, 2.0));
+        let buzz = speed(phone, self.phone_volume.clamp(0.0, 2.0));
         let (left, right) =
             self.balance((speed(triggers[0], feel).max(buzz), speed(triggers[1], feel).max(buzz)));
         (rumble.0.max(left), rumble.1.max(right))
@@ -1137,7 +1176,11 @@ mod tests {
         assert_eq!(config.rumble_source, RumbleSource::Both);
         assert_eq!(config.rumble_balance, -0.1, "the left grip a little stronger");
         assert_eq!((config.trigger_feel, config.trigger_hold), (1.0, 0.05));
-        assert_eq!(config.phone_buzz, 1.0, "the phone buzzes the grips");
+        assert_eq!(
+            (config.phone, config.phone_volume),
+            (PhoneMode::Tones, 1.0),
+            "the controller plays the phone's sounds"
+        );
         assert!(config.wants_triggers());
         assert!(config.turns_camera());
     }
@@ -1166,7 +1209,8 @@ mod tests {
             ("steam_haptics_width", "3"),
             ("steam_trigger_feel", "0.5"),
             ("steam_trigger_hold", "0.2"),
-            ("steam_phone_buzz", "1.5"),
+            ("steam_phone_volume", "1.5"),
+            ("steam_phone", "Buzz"),
         ]));
         assert_eq!(config.grips[0], Binding::buttons(X));
         assert!(config.grips[1].right_trigger);
@@ -1189,7 +1233,7 @@ mod tests {
         assert_eq!(config.haptics_width, 3.0);
         assert_eq!(config.trigger_feel, 0.5);
         assert_eq!(config.trigger_hold, 0.05, "out of range keeps the default");
-        assert_eq!(config.phone_buzz, 1.5);
+        assert_eq!((config.phone, config.phone_volume), (PhoneMode::Buzz, 1.5));
         assert_eq!(
             refused,
             [
@@ -1201,6 +1245,11 @@ mod tests {
         );
         let (off, _) = Config::from_ini(&ini(&[("steam_gyro", "off"), ("steam_right_pad", "click")]));
         assert!(!off.turns_camera());
+        let (phone, refused) = Config::from_ini(&ini(&[("steam_phone", "loud"), ("steam_phone_volume", "3")]));
+        assert_eq!((phone.phone, phone.phone_volume), (PhoneMode::Tones, 1.0), "unread: the defaults");
+        assert_eq!(refused.len(), 2);
+        let (tv, _) = Config::from_ini(&ini(&[("steam_phone", "off")]));
+        assert_eq!(tv.phone, PhoneMode::Off);
     }
 
     #[test]
@@ -1631,14 +1680,19 @@ mod tests {
         assert!(
             line.ends_with(
                 "trigger motors in 2 readings, left max 0.50, right max 0.75; 2 readings in a vehicle; \
-                 0 phone sounds, the longest 0.0 s"
+                 0 phone sounds, the longest 0.0 s; 0 phone tones"
             ),
             "{line}"
         );
         stats.note_phone(0.2);
         stats.note_phone(4.25);
         let line = stats.take().expect("the phone rang");
-        assert!(line.ends_with("; 2 phone sounds, the longest 4.2 s"), "{line}");
+        assert!(line.ends_with("; 2 phone sounds, the longest 4.2 s; 0 phone tones"), "{line}");
+        stats.note_tone(-12);
+        stats.note_tone(-3);
+        stats.note_tone(-20);
+        let line = stats.take().expect("the phone played tones");
+        assert!(line.ends_with("; 3 phone tones, the loudest at -3 dB"), "{line}");
     }
 
     #[test]
@@ -1891,9 +1945,9 @@ mod tests {
         let neither = Config { trigger_feel: 0.0, trigger_hold: 0.0, ..config };
         assert!(!neither.wants_triggers());
         assert_eq!(config.grips((0, 0), [0.0; 2], [0.25, 0.0], 0.5, false), (32_768, 32_768));
-        let loud = Config { phone_buzz: 2.0, ..config };
+        let loud = Config { phone_volume: 2.0, ..config };
         assert_eq!(loud.grips((0, 0), [0.0; 2], [0.0; 2], 0.75, false), (u16::MAX, u16::MAX));
-        let quiet = Config { phone_buzz: 0.0, ..config };
+        let quiet = Config { phone_volume: 0.0, ..config };
         assert_eq!(quiet.grips((0, 0), [0.0; 2], [0.0; 2], 1.0, false), (0, 0));
     }
 

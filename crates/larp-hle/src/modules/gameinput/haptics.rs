@@ -41,7 +41,11 @@
 //! The stub that keeps route 6 also marks, each time it runs, that a sound
 //! for the pad speaker is playing ([`take_phone_sound`]), wherever it goes: a
 //! Steam Controller (2026), which has no speaker, buzzes its grips while the
-//! phone rings, the sound staying on the TV.
+//! phone rings, the sound staying on the TV. Or, as its haptics can play
+//! tones, the `Pad` group plays on it instead of the TV ([`steam_phone`]):
+//! route 6 goes to `Pad` while it does, and the hook keeps the group's
+//! frames, mixed to one channel, for SDL's thread ([`take_phone_audio`]),
+//! which turns them into tones (`tones::PhoneVoice`).
 //!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
@@ -239,6 +243,45 @@ static ROUTE_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// The u32 in our page the route rewrite's stub sets to 1 each time a voice
 /// with route 6 (a sound for the pad speaker) is updated (0: not hooked).
 static PHONE_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// Whether a Steam Controller (2026) plays the `Pad` group, and the group's
+/// frames for it, one channel, not yet taken (at most [`PHONE_AUDIO_MAX`]).
+static STEAM_PHONE: AtomicBool = AtomicBool::new(false);
+static PHONE_AUDIO: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+/// Half a second of the `Pad` group's samples: what is older is dropped.
+const PHONE_AUDIO_MAX: usize = RATE as usize / 2;
+
+/// Sends route 6 to the `Pad` group for a Steam Controller (2026) (`on`) or
+/// back to the TV; whether the group's sounds can reach it at all, that is
+/// whether the route stub is in (the group itself is made when the title
+/// sets its audio up; until then route 6 stays on the TV).
+pub(super) fn steam_phone(on: bool) -> bool {
+    STEAM_PHONE.store(on, Ordering::Release);
+    if !on {
+        PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    refresh_route_six();
+    HOOKED.load(Ordering::Acquire) && ROUTE_SLOT.load(Ordering::Acquire) != 0
+}
+
+/// The `Pad` group's samples (one channel, [`RATE`] a second) since the last
+/// call, appended to `out`.
+pub(super) fn take_phone_audio(out: &mut Vec<f32>) {
+    out.append(&mut PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// The `Pad` group's sample rate.
+pub(super) const PHONE_RATE: u32 = RATE;
+
+/// Notes a frame of the `Pad` group for a Steam Controller (2026), mixed to
+/// one channel.
+fn note_phone_audio(left: &[f32], right: &[f32]) {
+    let mut audio = PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner());
+    audio.extend(left.iter().zip(right).map(|(l, r)| 0.5 * (l + r)));
+    if audio.len() > PHONE_AUDIO_MAX {
+        let extra = audio.len() - PHONE_AUDIO_MAX;
+        audio.drain(..extra);
+    }
+}
 
 /// Whether a sound for the pad speaker (route 6: the phone's ring and the
 /// like) played since the last call; none when the route stub is not in.
@@ -460,7 +503,10 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    if ACTIVE.load(Ordering::Relaxed) || MEASURE.load(Ordering::Relaxed) {
+    if ACTIVE.load(Ordering::Relaxed)
+        || MEASURE.load(Ordering::Relaxed)
+        || STEAM_PHONE.load(Ordering::Relaxed)
+    {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
@@ -469,6 +515,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
                     group,
                     &RING_STATE,
                     Some(&PEAKS),
+                    false,
                     &DESCRIBED,
                     "haptics: first PadHaptics frame",
                 );
@@ -477,6 +524,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
                     group,
                     &SPEAKER_RING,
                     None,
+                    true,
                     &PAD_DESCRIBED,
                     "haptics: first Pad (speaker) frame",
                 );
@@ -491,8 +539,10 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
 }
 
 /// Copies the group's frame into `ring` (a one-channel group on both sides)
-/// while a DualSense plays it, and notes its loudest samples in `peaks`, if
-/// given, while a Steam Controller (2026) wants them ([`measure_peaks`]).
+/// while a DualSense plays it, notes its loudest samples in `peaks`, if
+/// given, while a Steam Controller (2026) wants them ([`measure_peaks`]),
+/// and, for the `Pad` group (`phone`), keeps its samples while a Steam
+/// Controller plays them ([`steam_phone`]).
 ///
 /// # Safety
 /// `group` is one of the title's groups, during its output step.
@@ -500,6 +550,7 @@ unsafe fn take(
     group: usize,
     ring: &Mutex<Option<Ring>>,
     peaks: Option<&Peaks>,
+    phone: bool,
     described: &AtomicBool,
     what: &str,
 ) {
@@ -533,6 +584,9 @@ unsafe fn take(
             && MEASURE.load(Ordering::Relaxed)
         {
             peaks.note(left, right);
+        }
+        if phone && STEAM_PHONE.load(Ordering::Relaxed) {
+            note_phone_audio(left, right);
         }
         if ACTIVE.load(Ordering::Relaxed)
             && let Some(ring) = ring.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
@@ -623,10 +677,17 @@ pub(super) fn speaker_live() -> bool {
         && PAD_GROUP.load(Ordering::Acquire) != 0
 }
 
-/// The route the voice path keeps for route 6: 6 while the pad speaker
-/// plays, else 2, the Xbox build's own rewrite.
+/// Whether the `Pad` group is played now: by a DualSense's speaker, or by
+/// a Steam Controller (2026)'s haptics.
+fn pad_group_live() -> bool {
+    speaker_live()
+        || (STEAM_PHONE.load(Ordering::Relaxed) && PAD_GROUP.load(Ordering::Acquire) != 0)
+}
+
+/// The route the voice path keeps for route 6: 6 while the `Pad` group is
+/// played, else 2, the Xbox build's own rewrite.
 fn route_six() -> u32 {
-    if speaker_live() { 6 } else { 2 }
+    if pad_group_live() { 6 } else { 2 }
 }
 
 /// Puts [`route_six`] where the rewrite's stub reads it. Called whenever
@@ -645,7 +706,7 @@ fn refresh_route_six() {
 /// the switch's `jmp` with the caller's return address on the stack, so it
 /// returns to the caller as the switch would.
 extern "system" fn speaker_route(_engine: usize, _route: u32, _flag: u32) -> i32 {
-    if speaker_live() {
+    if pad_group_live() {
         ROUTED.fetch_add(1, Ordering::Relaxed);
         PAD_ID.load(Ordering::Relaxed) as i32
     } else {

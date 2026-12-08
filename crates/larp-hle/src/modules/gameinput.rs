@@ -35,6 +35,7 @@ mod sdl;
 mod stats;
 mod steamcontroller;
 mod steaminput;
+mod tones;
 #[cfg(any(windows, test))]
 mod touchpad;
 

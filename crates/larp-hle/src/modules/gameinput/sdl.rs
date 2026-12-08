@@ -45,8 +45,9 @@ use larp_core::steampad::{self, Family};
 
 use super::ps5_trigger::Trigger;
 use super::steamcontroller::{
-    self, Extras, HapticRumble, HapticStats, Mapper, PhoneBuzz, Reader, TriggerFeel,
+    self, Extras, HapticRumble, HapticStats, Mapper, PhoneBuzz, PhoneMode, Reader, TriggerFeel,
 };
+use super::tones::{self, PhoneVoice, TonePort};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, devices, haptics, host, lock,
@@ -76,6 +77,9 @@ const HAPTIC_REPORT: Duration = Duration::from_secs(30);
 /// How many phone sounds `play.log` names one by one; later ones are only
 /// counted in the 30-s line.
 const PHONE_LOGS: u32 = 40;
+/// Tone writes failing in a row before the phone's sounds go back to the TV
+/// (and the grips buzz while it rings instead).
+const TONE_FAILS: u32 = 10;
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 #[cfg(test)]
@@ -231,6 +235,10 @@ struct Newer {
     /// `SDL_GetGamepadSteamHandle` (SDL 3.2): not 0 for a pad Steam Input
     /// emulates (SDL reads its handle from Steam's `SteamVirtualGamepadInfo`).
     steam_handle: Option<unsafe extern "C" fn(Gamepad) -> u64>,
+    /// `SDL_GetGamepadPath` (SDL 3.2): the pad's device path, where a Steam
+    /// Controller (2026)'s phone tones are written ([`TonePort`]); without
+    /// it, the grips buzz instead.
+    gamepad_path: Option<unsafe extern "C" fn(Gamepad) -> *const c_char>,
 }
 
 impl Api {
@@ -268,6 +276,10 @@ impl Api {
             steam_handle: find(c"SDL_GetGamepadSteamHandle").map(|f| {
                 // SAFETY: SDL's export of this name, of this signature.
                 unsafe { std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad) -> u64>(f) }
+            }),
+            gamepad_path: find(c"SDL_GetGamepadPath").map(|f| {
+                // SAFETY: SDL's export of this name, of this signature.
+                unsafe { std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad) -> *const c_char>(f) }
             }),
         };
         Ok((api, newer, path))
@@ -800,6 +812,23 @@ struct Thread<'a> {
     phone: PhoneBuzz,
     phone_read: Instant,
     phone_logged: u32,
+    /// The Steam Controller (2026) playing the phone's sounds as tones
+    /// (`steam_phone = tones`), when one does.
+    phone_tones: Option<PhoneTones>,
+}
+
+/// A Steam Controller (2026) playing the phone's sounds ([`PhoneVoice`]).
+struct PhoneTones {
+    slot: usize,
+    port: TonePort,
+    voice: PhoneVoice,
+    /// The `Pad` group's samples taken, not yet cut into pieces.
+    audio: Vec<f32>,
+    /// When the tones were last worked out.
+    read: Instant,
+    /// Writes failed in a row, and whether a tone went out (said once).
+    failed: u32,
+    played: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -839,6 +868,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         phone: PhoneBuzz::default(),
         phone_read: Instant::now(),
         phone_logged: 0,
+        phone_tones: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -884,6 +914,9 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            if self.phone_tones.as_ref().is_some_and(|tones| tones.slot == slot) {
+                self.stop_tones("its controller disconnected");
+            }
             if self.pads.iter().flatten().all(|pad| pad.steam.is_none()) {
                 if self.haptics_on {
                     self.haptics_on = false;
@@ -984,7 +1017,7 @@ impl Thread<'_> {
                     let steam = Steam::open(&self.api, &self.newer, self.version, gamepad, slot);
                     self.hear_haptics(slot);
                     self.feel_triggers(slot);
-                    self.feel_phone(slot);
+                    self.feel_phone(slot, gamepad);
                     Some(steam)
                 }
                 (Family::SteamController2026, true) => {
@@ -1118,32 +1151,131 @@ impl Thread<'_> {
         }
     }
 
-    /// Starts buzzing the grips of the Steam Controller (2026) in `slot` while
-    /// the phone rings, when `steam_phone_buzz` wants it, and says how.
-    fn feel_phone(&mut self, slot: usize) {
-        if self.phone_on || self.steam_config.phone_buzz <= 0.0 {
+    /// Plays the phone's sounds on the Steam Controller (2026) in `slot`
+    /// (`gamepad`) as `steam_phone` says: as tones, instead of on the TV; or
+    /// on the TV, the grips buzzing while it rings; and says how.
+    fn feel_phone(&mut self, slot: usize, gamepad: Gamepad) {
+        let config = self.steam_config;
+        if self.phone_on || config.phone == PhoneMode::Off || config.phone_volume <= 0.0 {
             return;
         }
-        if haptics::take_phone_sound().is_some() {
-            self.phone_on = true;
-            self.phone_read = Instant::now();
+        if haptics::take_phone_sound().is_none() {
             tracing::info!(
                 slot,
-                buzz = self.steam_config.phone_buzz,
-                "host pads: Steam Controller (2026) phone: the grips buzz while the phone rings (the sounds the PS5 \
-                 plays on a DualSense's speaker, route 6; they stay on the TV) (steam_phone_buzz)"
+                "host pads: Steam Controller (2026) phone: the phone's sounds cannot be told apart (no route \
+                 hook: LARP_DS_HAPTICS=0, LARP_DUALSENSE=0 or another build); they stay on the TV, no buzz"
             );
+            return;
+        }
+        self.phone_on = true;
+        self.phone_read = Instant::now();
+        if config.phone == PhoneMode::Tones {
+            match self.open_tones(gamepad) {
+                Ok((port, path)) if haptics::steam_phone(true) => {
+                    tracing::info!(
+                        slot,
+                        volume = config.phone_volume,
+                        path = %path,
+                        "host pads: Steam Controller (2026) phone: the controller plays the phone's sounds as tones \
+                         in its haptics, instead of the TV, as a DualSense's speaker does (route 6) (steam_phone, \
+                         steam_phone_volume)"
+                    );
+                    self.phone_tones = Some(PhoneTones {
+                        slot,
+                        port,
+                        voice: PhoneVoice::new(haptics::PHONE_RATE),
+                        audio: Vec::new(),
+                        read: Instant::now(),
+                        failed: 0,
+                        played: false,
+                    });
+                    return;
+                }
+                Ok(_) => {
+                    haptics::steam_phone(false);
+                    tracing::info!(
+                        slot,
+                        "host pads: Steam Controller (2026) phone: no tones, the phone's sounds cannot be sent to \
+                         the controller (no route hook)"
+                    );
+                }
+                Err(why) => {
+                    tracing::info!(slot, "host pads: Steam Controller (2026) phone: no tones, {why}");
+                }
+            }
+        }
+        tracing::info!(
+            slot,
+            volume = config.phone_volume,
+            "host pads: Steam Controller (2026) phone: the grips buzz while the phone rings (the sounds the PS5 \
+             plays on a DualSense's speaker, route 6; they stay on the TV) (steam_phone, steam_phone_volume)"
+        );
+    }
+
+    /// `gamepad`'s device opened for tones ([`TonePort`]), and its path.
+    fn open_tones(&self, gamepad: Gamepad) -> Result<(TonePort, String), String> {
+        let path_of = self.newer.gamepad_path.ok_or("SDL has no SDL_GetGamepadPath")?;
+        // SAFETY: an open gamepad; SDL's string or null, read at once.
+        let path = unsafe { text(path_of(gamepad)) };
+        if path.is_empty() {
+            return Err(format!("SDL gives no device path for the controller ({})", self.api.error()));
+        }
+        match TonePort::open(&path) {
+            Ok(port) => Ok((port, path)),
+            Err(why) => Err(format!("the controller's device cannot take tones: {why} ({path})")),
+        }
+    }
+
+    /// Plays the phone's sounds as tones, when a Steam Controller (2026)
+    /// does ([`PhoneVoice`]), and stops after [`TONE_FAILS`] failed writes
+    /// in a row.
+    fn play_tones(&mut self, now: Instant) {
+        let Some(tones) = &mut self.phone_tones else {
+            return;
+        };
+        haptics::take_phone_audio(&mut tones.audio);
+        tones.voice.push(&tones.audio, self.steam_config.phone_volume);
+        tones.audio.clear();
+        let since = std::mem::replace(&mut tones.read, now);
+        let Some(tone) = tones.voice.next(now.saturating_duration_since(since).as_secs_f32()) else {
+            return;
+        };
+        if tones.port.tone(tone.gain_db, tone.hz, tones::VOICE_MS) {
+            tones.failed = 0;
+            self.haptic_stats.note_tone(tone.gain_db);
+            if !tones.played {
+                tones.played = true;
+                tracing::info!(
+                    slot = tones.slot,
+                    hz = tone.hz,
+                    gain_db = tone.gain_db,
+                    "host pads: the phone's first tone went to the Steam Controller (2026)"
+                );
+            }
         } else {
+            tones.failed += 1;
+            if tones.failed >= TONE_FAILS {
+                self.stop_tones("its device took no tone 10 times in a row");
+            }
+        }
+    }
+
+    /// Stops the phone's tones (`why`): its sounds go back to the TV, and
+    /// the grips buzz while it rings instead.
+    fn stop_tones(&mut self, why: &str) {
+        if let Some(tones) = self.phone_tones.take() {
+            haptics::steam_phone(false);
             tracing::info!(
-                slot,
-                "host pads: Steam Controller (2026) phone: no buzz, the phone's sounds cannot be seen (no route \
-                 hook: LARP_DS_HAPTICS=0, LARP_DUALSENSE=0 or another build)"
+                slot = tones.slot,
+                "host pads: Steam Controller (2026) phone: no more tones, {why}; the phone's sounds are on the TV \
+                 again"
             );
         }
     }
 
-    /// The phone's buzz now (0 to 1), noting and naming a phone sound that
-    /// ended ([`PhoneBuzz`]).
+    /// The phone's buzz now (0 to 1; 0 while the controller plays the
+    /// phone's tones), noting and naming a phone sound that ended
+    /// ([`PhoneBuzz`]).
     fn phone_buzz(&mut self, now: Instant) -> f32 {
         if !self.phone_on {
             return 0.0;
@@ -1152,18 +1284,20 @@ impl Thread<'_> {
         let since = std::mem::replace(&mut self.phone_read, now);
         let dt = now.saturating_duration_since(since).as_secs_f32();
         let (buzz, ended) = self.phone.update(seen, dt);
+        let tones = self.phone_tones.is_some();
         if let Some(seconds) = ended {
             self.haptic_stats.note_phone(seconds);
             if self.phone_logged < PHONE_LOGS {
                 self.phone_logged += 1;
                 tracing::info!(
                     seconds,
-                    buzzed = seconds >= steamcontroller::PHONE_START,
+                    buzzed = !tones && seconds >= steamcontroller::PHONE_START,
+                    tones,
                     "host pads: a phone sound (route 6, the PS5's pad speaker) ended"
                 );
             }
         }
-        buzz
+        if tones { 0.0 } else { buzz }
     }
 
     /// Sends the speeds the title asked for, and again those held (a request
@@ -1199,6 +1333,7 @@ impl Thread<'_> {
             if self.triggers_on { playstation::steam_effects() } else { [Trigger::Off; 2] };
         let feel_on = self.steam_config.trigger_feel > 0.0;
         let driving = crate::vehicle::seat() != crate::vehicle::Seat::None;
+        self.play_tones(now);
         let buzz = self.phone_buzz(now);
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
