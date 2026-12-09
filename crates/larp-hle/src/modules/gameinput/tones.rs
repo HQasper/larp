@@ -19,9 +19,14 @@
 //!
 //! The phone's sounds (the `Pad` group, see `haptics`) are played as these
 //! tones ([`PhoneVoice`]): cut into 40 ms pieces, each a tone at the pitch
-//! of its loudest partial and at its level.
+//! of its loudest partial and at its level. `LARP_PHONE_RECORD` (a `.wav`
+//! path) writes the sounds and the tones made of them down ([`Recorder`]).
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::Instant;
 
 /// The LFO tone report's id, and its length with the id.
 const LFO_TONE: u8 = 0x83;
@@ -62,11 +67,16 @@ const VOICE_HIGH: f32 = 2000.0;
 /// Where a piece's pitch is looked for (Hz), before it is moved by octaves.
 const SEARCH_LOW: f32 = 60.0;
 const SEARCH_HIGH: f32 = 8000.0;
-/// A piece at this level (a tone peaking at -6 dBFS) plays at 0 dB, test
-/// D9's tones' level and the loudest the tones are played at.
-const VOICE_FULL: f32 = 0.5;
-/// The quietest tone (dB): a quieter piece plays nothing.
-const VOICE_QUIETEST: f32 = -40.0;
+/// The tones' level. A piece at [`VOICE_FULL_DBFS`] or louder (as strong
+/// as a tone peaking there) plays at 0 dB, test D9's tones' level and the
+/// loudest the tones are played at; below that, each 2 dB quieter plays
+/// 1 dB quieter ([`VOICE_SLOPE`]), so the quiet parts still come through
+/// the controller's small actuators; below [`VOICE_FLOOR_DBFS`], nothing.
+/// Test D10 (-6 dBFS at 0 dB, dB for dB): too quiet; the loudest piece in
+/// each 30 s was -19 to -43 dBFS, most near -29.
+const VOICE_FULL_DBFS: f32 = -24.0;
+const VOICE_SLOPE: f32 = 0.5;
+const VOICE_FLOOR_DBFS: f32 = -60.0;
 /// Partials at least this share of the loudest one's level may be taken
 /// for the pitch instead of it: the one nearest the last piece's pitch,
 /// within [`VOICE_KEEP`] of it, so a sound whose two loudest partials are
@@ -88,6 +98,16 @@ pub(super) struct VoiceTone {
     pub gain_db: i8,
 }
 
+/// What a piece was found to be: its level (dBFS, as a sine as strong),
+/// the partial taken for its pitch (Hz, before it is moved by octaves),
+/// and its tone (none: too quiet).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Piece {
+    dbfs: f32,
+    partial: Option<f32>,
+    tone: Option<VoiceTone>,
+}
+
 /// The phone's sound as tones: the `Pad` group's samples cut into
 /// [`VOICE_MS`] pieces, each played as one tone at the pitch of its loudest
 /// partial and at its level, one after another at the pace they came.
@@ -107,6 +127,8 @@ pub(super) struct PhoneVoice {
     twiddles: Vec<(f32, f32)>,
     re: Vec<f32>,
     im: Vec<f32>,
+    /// Where the pieces are written down, while they are.
+    recorder: Option<Recorder>,
 }
 
 impl PhoneVoice {
@@ -136,7 +158,13 @@ impl PhoneVoice {
             twiddles,
             re: vec![0.0; SPECTRUM],
             im: vec![0.0; SPECTRUM],
+            recorder: None,
         }
+    }
+
+    /// Writes each piece that is not silent, and what it made, to `recorder`.
+    pub(super) fn record(&mut self, recorder: Recorder) {
+        self.recorder = Some(recorder);
     }
 
     /// Takes the next `samples`; each piece they complete is worked out at
@@ -145,9 +173,15 @@ impl PhoneVoice {
         for &sample in samples {
             self.piece.push(if sample.is_finite() { sample } else { 0.0 });
             if self.piece.len() == self.length {
-                let tone = self.tone(volume);
+                let piece = self.analyse(volume);
+                if let Some(recorder) = &mut self.recorder
+                    && piece.dbfs >= RECORD_QUIETEST
+                    && !recorder.write(&self.piece, &piece)
+                {
+                    self.recorder = None;
+                }
                 self.piece.clear();
-                self.ready.push_back(tone);
+                self.ready.push_back(piece.tone);
                 if self.ready.len() > VOICE_BEHIND {
                     self.ready.pop_front();
                 }
@@ -188,18 +222,19 @@ impl PhoneVoice {
         tone
     }
 
-    /// The tone for the piece just filled: none when it is too quiet.
-    fn tone(&mut self, volume: f32) -> Option<VoiceTone> {
+    /// The piece just filled, worked out at `volume`.
+    fn analyse(&mut self, volume: f32) -> Piece {
         let count = self.piece.len() as f32;
         let mean = self.piece.iter().sum::<f32>() / count;
         let power = self.piece.iter().map(|s| (s - mean) * (s - mean)).sum::<f32>() / count;
         // The peak of a sine as strong.
-        let level = (2.0 * power).sqrt() * volume.max(0.0);
-        let gain = 20.0 * (level / VOICE_FULL).log10();
-        if gain.is_nan() || gain < VOICE_QUIETEST {
+        let dbfs = 20.0 * (2.0 * power).sqrt().log10();
+        let quiet = Piece { dbfs, partial: None, tone: None };
+        if dbfs.is_nan() || dbfs < VOICE_FLOOR_DBFS || volume.is_nan() || volume <= 0.0 {
             self.last_hz = None;
-            return None;
+            return quiet;
         }
+        let gain = ((dbfs - VOICE_FULL_DBFS) * VOICE_SLOPE + 20.0 * volume.log10()).min(0.0);
         for (at, (re, im)) in self.re.iter_mut().zip(self.im.iter_mut()).enumerate() {
             *re = self.piece.get(at).map_or(0.0, |s| (s - mean) * self.window[at]);
             *im = 0.0;
@@ -222,7 +257,11 @@ impl PhoneVoice {
             let shift = if bend < 0.0 { (0.5 * (a - c) / bend).clamp(-0.5, 0.5) } else { 0.0 };
             (bin as f32 + shift) * bin_hz
         };
-        let mut hz = peaks.iter().find(|&&(_, level)| level == loudest).map(|&(bin, _)| hz_at(bin))?;
+        let loudest_hz =
+            peaks.iter().find(|&&(_, level)| level == loudest).map(|&(bin, _)| hz_at(bin));
+        let Some(mut hz) = loudest_hz else {
+            return quiet;
+        };
         if let Some(last) = self.last_hz {
             let near = peaks
                 .iter()
@@ -243,8 +282,107 @@ impl PhoneVoice {
         while played < VOICE_LOW {
             played *= 2.0;
         }
-        Some(VoiceTone { hz: played.round() as u16, gain_db: gain.min(0.0).round() as i8 })
+        Piece {
+            dbfs,
+            partial: Some(hz),
+            tone: Some(VoiceTone { hz: played.round() as u16, gain_db: gain.round() as i8 }),
+        }
     }
+}
+
+/// Pieces quieter than this (dBFS) are not written down: silence between
+/// the phone's sounds.
+const RECORD_QUIETEST: f32 = -90.0;
+/// The most pieces written down: three minutes.
+const RECORD_PIECES: u32 = 4500;
+
+/// The phone's sound and the tones made of it, written down to work the
+/// tones out from: each piece that is not silent goes to a WAV file (one
+/// channel, 16 bits), and a line for it to a CSV file beside it (the piece,
+/// seconds since the recording began, its level, the partial taken for its
+/// pitch, the tone's pitch and gain), at most [`RECORD_PIECES`].
+pub(super) struct Recorder {
+    wav: File,
+    csv: File,
+    rate: u32,
+    pieces: u32,
+    /// Bytes of samples written.
+    data: u32,
+    began: Instant,
+}
+
+impl Recorder {
+    /// Starts `wav` and the CSV file beside it (`.csv`), for samples at
+    /// `rate` a second; any there are replaced.
+    pub(super) fn create(wav: &Path, rate: u32) -> std::io::Result<Recorder> {
+        let mut file = File::create(wav)?;
+        file.write_all(&wav_header(rate, 0))?;
+        let mut csv = File::create(wav.with_extension("csv"))?;
+        csv.write_all(b"piece,seconds,level_dbfs,partial_hz,tone_hz,gain_db\r\n")?;
+        Ok(Recorder { wav: file, csv, rate, pieces: 0, data: 0, began: Instant::now() })
+    }
+
+    /// Writes `samples` and what they made; false once it is full or a
+    /// write failed (it stops then).
+    fn write(&mut self, samples: &[f32], piece: &Piece) -> bool {
+        if self.pieces >= RECORD_PIECES {
+            return false;
+        }
+        let bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
+            .collect();
+        let written = (|| -> std::io::Result<()> {
+            self.wav.seek(SeekFrom::End(0))?;
+            self.wav.write_all(&bytes)?;
+            self.data += bytes.len() as u32;
+            // The sizes kept right after each piece: the game may end at any time.
+            self.wav.seek(SeekFrom::Start(0))?;
+            self.wav.write_all(&wav_header(self.rate, self.data))?;
+            let number = |n: Option<f32>| n.map(|n| format!("{n:.1}")).unwrap_or_default();
+            write!(
+                self.csv,
+                "{},{:.3},{:.1},{},{},{}\r\n",
+                self.pieces,
+                self.began.elapsed().as_secs_f32(),
+                piece.dbfs,
+                number(piece.partial),
+                piece.tone.map(|t| t.hz.to_string()).unwrap_or_default(),
+                piece.tone.map(|t| t.gain_db.to_string()).unwrap_or_default(),
+            )
+        })();
+        self.pieces += 1;
+        match written {
+            Ok(()) if self.pieces < RECORD_PIECES => true,
+            Ok(()) => {
+                tracing::info!("host pads: the phone recording is full (three minutes of sound)");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "host pads: the phone recording stopped, a write failed");
+                false
+            }
+        }
+    }
+}
+
+/// A WAV file's header: one channel of 16-bit samples at `rate`, `data`
+/// bytes of them.
+fn wav_header(rate: u32, data: u32) -> [u8; 44] {
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36 + data).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes());
+    header[22..24].copy_from_slice(&1u16.to_le_bytes());
+    header[24..28].copy_from_slice(&rate.to_le_bytes());
+    header[28..32].copy_from_slice(&(rate * 2).to_le_bytes());
+    header[32..34].copy_from_slice(&2u16.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data.to_le_bytes());
+    header
 }
 
 /// An in-place radix-2 FFT of `re` + i `im` (as long as `twiddles` times
@@ -452,6 +590,11 @@ mod tests {
             .collect()
     }
 
+    /// A sine's peak at `dbfs`.
+    fn peak(dbfs: f32) -> f32 {
+        10f32.powf(dbfs / 20.0)
+    }
+
     /// The tone `voice` works out for one piece of `parts` at `volume`.
     fn piece(voice: &mut PhoneVoice, parts: &[(f32, f32)], volume: f32) -> Option<VoiceTone> {
         voice.push(&sines(parts, PIECE), volume);
@@ -489,14 +632,16 @@ mod tests {
     fn a_phone_tone_takes_its_piece_s_pitch_and_level() {
         let mut voice = PhoneVoice::new(RATE);
         assert_eq!(voice.length, PIECE, "40 ms at 48 kHz");
-        let tone = piece(&mut voice, &[(440.0, 0.5)], 1.0);
+        let tone = piece(&mut voice, &[(440.0, peak(-24.0))], 1.0);
         assert!(near(tone, 440, 2), "{tone:?}");
-        assert_eq!(tone.map(|t| t.gain_db), Some(0), "-6 dBFS plays at 0 dB");
-        let tone = piece(&mut voice, &[(440.0, 0.25)], 1.0);
-        assert_eq!(tone.map(|t| t.gain_db), Some(-6));
-        let tone = piece(&mut voice, &[(440.0, 0.25)], 2.0);
-        assert_eq!(tone.map(|t| t.gain_db), Some(0), "the volume");
-        let tone = piece(&mut voice, &[(440.0, 0.5)], 4.0);
+        assert_eq!(tone.map(|t| t.gain_db), Some(0), "-24 dBFS plays at 0 dB");
+        let tone = piece(&mut voice, &[(440.0, peak(-36.0))], 1.0);
+        assert_eq!(tone.map(|t| t.gain_db), Some(-6), "12 dB quieter plays 6 dB quieter");
+        let tone = piece(&mut voice, &[(440.0, peak(-36.0))], 2.0);
+        assert_eq!(tone.map(|t| t.gain_db), Some(0), "the volume: 6 dB louder");
+        let tone = piece(&mut voice, &[(440.0, peak(-36.0))], 0.5);
+        assert_eq!(tone.map(|t| t.gain_db), Some(-12), "the volume: 6 dB quieter");
+        let tone = piece(&mut voice, &[(440.0, 0.5)], 2.0);
         assert_eq!(tone.map(|t| t.gain_db), Some(0), "never past 0 dB");
         assert!(near(piece(&mut voice, &[(1234.0, 0.5)], 1.0), 1234, 3));
         assert!(near(piece(&mut voice, &[(180.0, 0.5)], 1.0), 180, 3));
@@ -526,9 +671,9 @@ mod tests {
     fn a_quiet_piece_plays_nothing() {
         let mut voice = PhoneVoice::new(RATE);
         assert_eq!(piece(&mut voice, &[], 1.0), None, "silence");
-        assert_eq!(piece(&mut voice, &[(440.0, 0.004)], 1.0), None, "below -40 dB");
-        let tone = piece(&mut voice, &[(440.0, 0.006)], 1.0);
-        assert_eq!(tone.map(|t| t.gain_db), Some(-38));
+        assert_eq!(piece(&mut voice, &[(440.0, peak(-61.0))], 1.0), None, "below -60 dBFS");
+        let tone = piece(&mut voice, &[(440.0, peak(-59.0))], 1.0);
+        assert_eq!(tone.map(|t| t.gain_db), Some(-18), "-60 dBFS and up still play");
         assert_eq!(piece(&mut voice, &[(440.0, 0.5)], 0.0), None, "volume 0");
     }
 
@@ -574,5 +719,43 @@ mod tests {
         assert!(near(voice.next(0.0), 500, 3), "a quiet start is passed over");
         assert_eq!(voice.next(0.04), None, "a quiet piece: a gap");
         assert!(near(voice.next(0.04), 600, 3));
+    }
+
+    #[test]
+    fn the_wav_header_says_one_channel_of_16_bits() {
+        let header = wav_header(48_000, 3840);
+        assert_eq!(&header[0..4], b"RIFF");
+        assert_eq!(header[4..8], (36u32 + 3840).to_le_bytes());
+        assert_eq!(&header[8..16], b"WAVEfmt ");
+        assert_eq!(header[20..24], [1, 0, 1, 0], "PCM, one channel");
+        assert_eq!(header[24..28], 48_000u32.to_le_bytes());
+        assert_eq!(header[28..32], 96_000u32.to_le_bytes(), "bytes a second");
+        assert_eq!(header[32..36], [2, 0, 16, 0], "2 bytes a sample, 16 bits");
+        assert_eq!(&header[36..40], b"data");
+        assert_eq!(header[40..44], 3840u32.to_le_bytes());
+    }
+
+    #[test]
+    fn the_recorder_writes_the_sounding_pieces_and_their_tones() {
+        let wav = std::env::temp_dir().join(format!("larp-phone-test-{}.wav", std::process::id()));
+        let csv = wav.with_extension("csv");
+        let mut voice = PhoneVoice::new(RATE);
+        voice.record(Recorder::create(&wav, RATE).expect("a temporary file"));
+        voice.push(&sines(&[(440.0, peak(-24.0))], PIECE), 1.0);
+        voice.push(&sines(&[], PIECE), 1.0);
+        voice.push(&sines(&[(880.0, peak(-90.0) * 0.5)], PIECE), 1.0);
+        voice.push(&sines(&[(660.0, peak(-70.0))], PIECE), 1.0);
+        let bytes = std::fs::read(&wav).expect("the WAV file");
+        let lines = std::fs::read_to_string(&csv).expect("the CSV file");
+        drop(voice);
+        let _ = std::fs::remove_file(&wav);
+        let _ = std::fs::remove_file(&csv);
+        assert_eq!(bytes.len(), 44 + 2 * PIECE * 2, "two pieces: the silent ones are left out");
+        assert_eq!(bytes[40..44], (2 * PIECE as u32 * 2).to_le_bytes(), "the size kept right");
+        let lines: Vec<&str> = lines.lines().collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].starts_with("0,") && lines[1].ends_with(",440,0"), "{}", lines[1]);
+        let quiet = lines[2];
+        assert!(quiet.starts_with("1,") && quiet.ends_with(",,"), "too quiet to play: {quiet}");
     }
 }

@@ -158,14 +158,14 @@ pub(super) enum RumbleSource {
 /// (route 6: the phone's ring, its apps' sounds).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PhoneMode {
-    /// The controller plays them instead of the TV, as a DualSense's speaker
+    /// The controller plays them instead of the speakers, as a DualSense's speaker
     /// does, as tones in its haptics (`tones::PhoneVoice`); when it cannot,
     /// as [`Self::Buzz`].
     Tones,
-    /// They stay on the TV, and the grips buzz while one plays as long as a
+    /// They stay on the speakers, and the grips buzz while one plays as long as a
     /// ring does ([`PhoneBuzz`]).
     Buzz,
-    /// They stay on the TV.
+    /// They stay on the speakers.
     Off,
 }
 
@@ -197,6 +197,17 @@ pub(super) struct HapticStats {
     /// The phone's tones played, and the loudest's gain (dB).
     tones: u32,
     loudest_tone: Option<i8>,
+    /// Readings with the title's rumble, and its heavy and light motors'
+    /// speeds (0 to 1) summed over them and at their highest.
+    game: u32,
+    game_sum: [f32; 2],
+    game_max: [f32; 2],
+    /// Readings with the grips rumbling, and the stronger grip's speed (0
+    /// to 1) summed over them, before and after the steady rumble is eased
+    /// ([`SteadyEase`]).
+    steady: u32,
+    before_sum: f32,
+    after_sum: f32,
 }
 
 impl HapticStats {
@@ -250,6 +261,32 @@ impl HapticStats {
         self.longest_phone = self.longest_phone.max(seconds);
     }
 
+    /// The title's heavy and light motor speeds of a reading.
+    pub(super) fn note_game(&mut self, (heavy, light): (u16, u16)) {
+        if (heavy, light) == (0, 0) {
+            return;
+        }
+        self.game += 1;
+        let full = f32::from(u16::MAX);
+        for (side, speed) in [heavy, light].into_iter().enumerate() {
+            let speed = f32::from(speed) / full;
+            self.game_sum[side] += speed;
+            self.game_max[side] = self.game_max[side].max(speed);
+        }
+    }
+
+    /// The grips' speeds of a reading before and after the steady rumble
+    /// was eased.
+    pub(super) fn note_steady(&mut self, before: (u16, u16), after: (u16, u16)) {
+        if before == (0, 0) {
+            return;
+        }
+        let full = f32::from(u16::MAX);
+        self.steady += 1;
+        self.before_sum += f32::from(before.0.max(before.1)) / full;
+        self.after_sum += f32::from(after.0.max(after.1)) / full;
+    }
+
     /// A phone tone played at `gain_db`.
     pub(super) fn note_tone(&mut self, gain_db: i8) {
         self.tones += 1;
@@ -266,21 +303,23 @@ impl HapticStats {
             && seen.motors == 0
             && seen.phone == 0
             && seen.tones == 0
+            && seen.game == 0
         {
             return None;
         }
         let percent = |part: u32, of: u32| {
             if of == 0 { 0.0 } else { 100.0 * part as f32 / of as f32 }
         };
-        let mean = |side: usize| {
-            if seen.sounding == 0 { 0.0 } else { seen.sum[side] / seen.sounding as f32 }
-        };
+        let mean_of = |sum: f32, of: u32| if of == 0 { 0.0 } else { sum / of as f32 };
+        let mean = |side: usize| mean_of(seen.sum[side], seen.sounding);
         Some(format!(
             "{} readings with sound, one side at least twice the other in {:.0} % of them; \
              left mean {:.3} max {:.3}, right mean {:.3} max {:.3}; \
              {} readings with the grips rumbling, one grip a quarter of full above the other in {:.0} % of them; \
              {} trigger clicks; trigger motors in {} readings, left max {:.2}, right max {:.2}; \
-             {} readings in a vehicle; {} phone sounds, the longest {:.1} s; {} phone tones{}",
+             {} readings in a vehicle; {} phone sounds, the longest {:.1} s; {} phone tones{}; \
+             the game's rumble in {} readings, heavy mean {:.2} max {:.2}, light mean {:.2} max {:.2}; \
+             the stronger grip at {:.0} % on average while rumbling, {:.0} % with the steady rumble eased",
             seen.sounding,
             percent(seen.one_sided, seen.sounding),
             mean(0),
@@ -298,6 +337,13 @@ impl HapticStats {
             seen.longest_phone,
             seen.tones,
             seen.loudest_tone.map(|gain| format!(", the loudest at {gain} dB")).unwrap_or_default(),
+            seen.game,
+            mean_of(seen.game_sum[0], seen.game),
+            seen.game_max[0],
+            mean_of(seen.game_sum[1], seen.game),
+            seen.game_max[1],
+            100.0 * mean_of(seen.before_sum, seen.steady),
+            100.0 * mean_of(seen.after_sum, seen.steady),
         ))
     }
 }
@@ -346,6 +392,11 @@ pub(super) struct Config {
     /// louder side) to this power. 1 as the title pans the sound, 0 the same
     /// in both grips, 2 (default) the quieter side clearly weaker.
     pub haptics_width: f32,
+    /// How much of a steady rumble the grips keep (0 to 1; 1 all of it):
+    /// each grip's speed less the rest of its floor ([`SteadyEase`]), so a
+    /// car's rumble on the road is softer while a hit on top keeps all it
+    /// adds.
+    pub rumble_steady: f32,
     /// The title's trigger effects (the PS5 build's adaptive triggers) and
     /// its trigger motor levels in the grips, times their usual (0 to 2; 0
     /// off): a click where an effect's resistance begins or gives way, its
@@ -413,6 +464,46 @@ impl HapticRumble {
     }
 }
 
+/// How fast a grip's floor (the steady part of its rumble) follows its
+/// speed up: to about two thirds in this many seconds. A hit, a shot or a
+/// crash is over before much of it counts as steady; a car's rumble held
+/// for a second is steady.
+const STEADY_RISE: f32 = 0.6;
+
+/// Eases the steady part of the grips' rumble (`steam_rumble_steady`):
+/// each grip's speed less a share of its floor, which drops at once with
+/// the speed and follows it up over [`STEADY_RISE`]. A rumble held at one
+/// speed is felt at `keep` times it; a hit on top of it keeps all it adds.
+/// Test D9: with the trigger motors out of the grips in vehicles, driving
+/// on the road still rumbled a little too strongly, hits felt fine; the
+/// game's own rumble ran nearly all the time while driving.
+#[derive(Debug, Default)]
+pub(super) struct SteadyEase {
+    floor: [f32; 2],
+}
+
+impl SteadyEase {
+    /// Takes the grips' speeds `dt` seconds after the last call and gives
+    /// them with `keep` (0 to 1) of their floor.
+    pub(super) fn update(&mut self, speeds: (u16, u16), keep: f32, dt: f32) -> (u16, u16) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let keep = if keep.is_finite() { keep.clamp(0.0, 1.0) } else { 1.0 };
+        let full = f32::from(u16::MAX);
+        let rise = 1.0 - (-dt / STEADY_RISE).exp();
+        let mut ease = |side: usize, speed: u16| {
+            let speed = f32::from(speed) / full;
+            let floor = &mut self.floor[side];
+            if speed <= *floor {
+                *floor = speed;
+            } else {
+                *floor += (speed - *floor) * rise;
+            }
+            ((speed - (1.0 - keep) * *floor).clamp(0.0, 1.0) * full).round() as u16
+        };
+        (ease(0, speeds.0), ease(1, speeds.1))
+    }
+}
+
 /// How far the camera turns for a thumb moved across the whole right
 /// trackpad at `steam_trackpad_sensitivity = 1`: about 115 degrees.
 pub(super) const PAD_RADIANS: f32 = 2.0;
@@ -473,6 +564,7 @@ impl Default for Config {
             rumble_source: RumbleSource::Both,
             haptics_strength: 1.0,
             haptics_width: 2.0,
+            rumble_steady: 0.7,
             trigger_feel: 1.0,
             trigger_hold: 0.05,
             phone: PhoneMode::Tones,
@@ -547,6 +639,7 @@ impl Config {
         take("steam_rumble_balance", &mut |v| number(v, -0.5..=0.5, &mut config.rumble_balance));
         take("steam_haptics_strength", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_strength));
         take("steam_haptics_width", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_width));
+        take("steam_rumble_steady", &mut |v| number(v, 0.0..=1.0, &mut config.rumble_steady));
         take("steam_trigger_feel", &mut |v| number(v, 0.0..=2.0, &mut config.trigger_feel));
         take("steam_trigger_hold", &mut |v| number(v, 0.0..=0.15, &mut config.trigger_hold));
         take("steam_phone_volume", &mut |v| number(v, 0.0..=2.0, &mut config.phone_volume));
@@ -956,7 +1049,7 @@ const PHONE_LONGEST: f32 = 20.0;
 
 /// The grips' buzz while the phone rings: the title's sounds for the pad
 /// speaker (route 6), which a Steam Controller (2026) has none of, felt as a
-/// phone on vibrate, the sound staying on the TV.
+/// phone on vibrate, the sound staying on the speakers.
 #[derive(Debug, Default)]
 pub(super) struct PhoneBuzz {
     /// Seconds since the phone sound began (0 while there is none).
@@ -1175,6 +1268,7 @@ mod tests {
         assert_eq!(config.reader, Reader::Larp, "larp reads the controller, Steam started or not");
         assert_eq!(config.rumble_source, RumbleSource::Both);
         assert_eq!(config.rumble_balance, -0.1, "the left grip a little stronger");
+        assert_eq!(config.rumble_steady, 0.7, "a steady rumble eased");
         assert_eq!((config.trigger_feel, config.trigger_hold), (1.0, 0.05));
         assert_eq!(
             (config.phone, config.phone_volume),
@@ -1207,6 +1301,7 @@ mod tests {
             ("steam_rumble_source", "Haptics"),
             ("steam_haptics_strength", "1.5"),
             ("steam_haptics_width", "3"),
+            ("steam_rumble_steady", "0.5"),
             ("steam_trigger_feel", "0.5"),
             ("steam_trigger_hold", "0.2"),
             ("steam_phone_volume", "1.5"),
@@ -1231,6 +1326,7 @@ mod tests {
         assert_eq!(config.rumble_source, RumbleSource::Haptics);
         assert_eq!(config.haptics_strength, 1.5);
         assert_eq!(config.haptics_width, 3.0);
+        assert_eq!(config.rumble_steady, 0.5);
         assert_eq!(config.trigger_feel, 0.5);
         assert_eq!(config.trigger_hold, 0.05, "out of range keeps the default");
         assert_eq!((config.phone, config.phone_volume), (PhoneMode::Buzz, 1.5));
@@ -1678,21 +1774,64 @@ mod tests {
         stats.note_motors([0.5, f32::NAN], false);
         let line = stats.take().expect("the trigger motors ran");
         assert!(
-            line.ends_with(
+            line.contains(
                 "trigger motors in 2 readings, left max 0.50, right max 0.75; 2 readings in a vehicle; \
-                 0 phone sounds, the longest 0.0 s; 0 phone tones"
+                 0 phone sounds, the longest 0.0 s; 0 phone tones;"
             ),
             "{line}"
         );
         stats.note_phone(0.2);
         stats.note_phone(4.25);
         let line = stats.take().expect("the phone rang");
-        assert!(line.ends_with("; 2 phone sounds, the longest 4.2 s; 0 phone tones"), "{line}");
+        assert!(line.contains("; 2 phone sounds, the longest 4.2 s; 0 phone tones;"), "{line}");
         stats.note_tone(-12);
         stats.note_tone(-3);
         stats.note_tone(-20);
         let line = stats.take().expect("the phone played tones");
-        assert!(line.ends_with("; 3 phone tones, the loudest at -3 dB"), "{line}");
+        assert!(line.contains("; 3 phone tones, the loudest at -3 dB;"), "{line}");
+        stats.note_game((0, 0));
+        stats.note_game((u16::MAX, 0));
+        stats.note_game((0, 32_768));
+        stats.note_steady((0, 0), (0, 0));
+        stats.note_steady((32_768, 0), (16_384, 0));
+        stats.note_steady((0, u16::MAX), (0, u16::MAX));
+        let line = stats.take().expect("the game rumbled");
+        assert!(
+            line.ends_with(
+                "; the game's rumble in 2 readings, heavy mean 0.50 max 1.00, light mean 0.25 max 0.50; \
+                 the stronger grip at 75 % on average while rumbling, 63 % with the steady rumble eased"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_steady_rumble_is_eased_and_a_hit_on_top_keeps_what_it_adds() {
+        let mut ease = SteadyEase::default();
+        let full = f32::from(u16::MAX);
+        let speed = |s: f32| (s * full).round() as u16;
+        let first = ease.update((speed(0.5), 0), 0.7, 0.001);
+        assert!(first.0 > speed(0.49), "a rise is not steady yet: {first:?}");
+        let mut held = first;
+        for _ in 0..3000 {
+            held = ease.update((speed(0.5), 0), 0.7, 0.001);
+        }
+        assert!(held.0.abs_diff(speed(0.35)) < 200, "held for 3 s: 0.7 of it, {held:?}");
+        let mut hit = held;
+        for _ in 0..100 {
+            hit = ease.update((speed(1.0), 0), 0.7, 0.001);
+        }
+        let floor = 0.5 + 0.5 * (1.0 - (-0.1f32 / STEADY_RISE).exp());
+        assert!(hit.0.abs_diff(speed(1.0 - 0.3 * floor)) < 200, "a 0.1 s hit: {hit:?}");
+        assert!(hit.0 > speed(0.8), "the hit keeps most of its strength: {hit:?}");
+        assert_eq!(ease.update((0, 0), 0.7, 0.001), (0, 0), "stopped");
+        let after = ease.update((speed(0.5), 0), 0.7, 0.001);
+        assert!(after.0 > speed(0.49), "the floor dropped with the speed: {after:?}");
+        let mut off = SteadyEase::default();
+        for _ in 0..3000 {
+            held = off.update((speed(0.5), speed(0.25)), 1.0, 0.001);
+        }
+        assert_eq!(held, (speed(0.5), speed(0.25)), "keep 1: as it is");
     }
 
     #[test]
