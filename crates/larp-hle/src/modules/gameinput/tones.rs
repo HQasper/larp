@@ -487,7 +487,7 @@ impl Recorder {
 
 /// A WAV file's header: one channel of 16-bit samples at `rate`, `data`
 /// bytes of them.
-fn wav_header(rate: u32, data: u32) -> [u8; 44] {
+pub(super) fn wav_header(rate: u32, data: u32) -> [u8; 44] {
     let mut header = [0u8; 44];
     header[0..4].copy_from_slice(b"RIFF");
     header[4..8].copy_from_slice(&(36 + data).to_le_bytes());
@@ -568,13 +568,18 @@ mod port {
     /// How long a write may take before it is given up: a tone is short.
     const WRITE_MS: u32 = 20;
 
-    /// A Steam Controller (2026)'s HID collection, open for tone reports.
+    /// A Steam Controller (2026)'s HID collection, open for tone reports
+    /// (and the phone's PCM stream, `pcm`).
     pub(in super::super) struct TonePort {
         handle: HANDLE,
         event: HANDLE,
         /// The collection's output report length: each write is that long.
         length: usize,
     }
+
+    // SAFETY: the handles are the process's, usable from any thread; one
+    // thread at a time owns the port.
+    unsafe impl Send for TonePort {}
 
     impl TonePort {
         /// Opens the collection at `path` (as SDL names it), shared.
@@ -627,12 +632,20 @@ mod port {
         /// Plays a tone of `hz` for `ms` at `gain_db` on both grips; whether
         /// the report went out.
         pub(in super::super) fn tone(&self, gain_db: i8, hz: u16, ms: u16) -> bool {
-            self.write(&lfo_tone(SIDE, gain_db, hz, ms, 0, 0))
+            self.write_report(&lfo_tone(SIDE, gain_db, hz, ms, 0, 0))
         }
 
-        /// Writes `report`, padded to the collection's output length,
-        /// waiting at most [`WRITE_MS`].
-        fn write(&self, report: &[u8]) -> bool {
+        /// The collection's output report length (bytes).
+        pub(in super::super) fn output_length(&self) -> usize {
+            self.length
+        }
+
+        /// Writes `report` (at most [`Self::output_length`] bytes), padded
+        /// to the collection's output length, waiting at most [`WRITE_MS`].
+        pub(in super::super) fn write_report(&self, report: &[u8]) -> bool {
+            if report.len() > self.length {
+                return false;
+            }
             let mut buffer = vec![0u8; self.length];
             buffer[..report.len()].copy_from_slice(report);
             // SAFETY: plain data; only the event is set.

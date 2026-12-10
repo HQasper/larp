@@ -44,9 +44,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use larp_core::steampad::{self, Family};
 
 use super::ps5_trigger::Trigger;
+use super::pcm::{self, PhoneStream};
 use super::steamcontroller::{
-    self, Extras, HapticRumble, HapticStats, Mapper, PhoneBuzz, PhoneMode, Reader, SteadyEase,
-    TriggerFeel,
+    self, Extras, HapticRumble, HapticStats, Mapper, PhoneBuzz, PhoneMode, PhoneSound, Reader,
+    SteadyEase, TriggerFeel,
 };
 use super::tones::{self, PhoneVoice, Recorder, TonePort};
 use super::{
@@ -817,8 +818,16 @@ struct Thread<'a> {
     phone_read: Instant,
     phone_logged: u32,
     /// The Steam Controller (2026) playing the phone's sounds as tones
-    /// (`steam_phone = tones`), when one does.
+    /// (`steam_phone_sound = tones`), or as sound (`audio`), when one does.
     phone_tones: Option<PhoneTones>,
+    phone_audio: Option<PhoneAudio>,
+}
+
+/// A Steam Controller (2026) playing the phone's sounds as sound: the
+/// stream's thread ([`PhoneStream`]).
+struct PhoneAudio {
+    slot: usize,
+    stream: PhoneStream,
 }
 
 /// The phone's tones for the Steam Controller (2026) in `slot`, writing the
@@ -902,6 +911,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         phone_read: Instant::now(),
         phone_logged: 0,
         phone_tones: None,
+        phone_audio: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -947,7 +957,9 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
-            if self.phone_tones.as_ref().is_some_and(|tones| tones.slot == slot) {
+            if self.phone_tones.as_ref().is_some_and(|tones| tones.slot == slot)
+                || self.phone_audio.as_ref().is_some_and(|audio| audio.slot == slot)
+            {
                 self.stop_tones("its controller disconnected");
             }
             if self.pads.iter().flatten().all(|pad| pad.steam.is_none()) {
@@ -1206,6 +1218,29 @@ impl Thread<'_> {
             let speakers = config.phone == PhoneMode::Both;
             match self.open_tones(gamepad) {
                 Ok((port, path)) if haptics::steam_phone(true, speakers) => {
+                    if config.phone_sound == PhoneSound::Audio {
+                        if port.output_length() >= pcm::REPORT_BYTES {
+                            self.stream_phone(slot, gamepad, port, &path, speakers);
+                            if self.phone_audio.is_some() {
+                                return;
+                            }
+                            haptics::steam_phone(false, false);
+                            // The buzz, below.
+                            tracing::info!(
+                                slot,
+                                volume = config.phone_volume,
+                                "host pads: Steam Controller (2026) phone: the grips buzz while the phone rings (the \
+                                 sounds stay on the speakers) (steam_phone, steam_phone_volume)"
+                            );
+                            return;
+                        }
+                        tracing::info!(
+                            slot,
+                            length = port.output_length(),
+                            "host pads: Steam Controller (2026) phone: no stream, the device's output reports are too \
+                             short; tones instead"
+                        );
+                    }
                     tracing::info!(
                         slot,
                         volume = config.phone_volume,
@@ -1247,6 +1282,49 @@ impl Thread<'_> {
         );
     }
 
+    /// Starts streaming the phone's sounds to the Steam Controller (2026) in
+    /// `slot` (`gamepad`, its device open as `port` at `path`), in the format
+    /// its connection takes ([`pcm::Format::for_product`]), written down
+    /// where `LARP_PHONE_RECORD` says; says how. `phone_audio` stays empty if
+    /// its thread does not start.
+    fn stream_phone(
+        &mut self,
+        slot: usize,
+        gamepad: Gamepad,
+        port: TonePort,
+        path: &str,
+        speakers: bool,
+    ) {
+        let volume = self.steam_config.phone_volume;
+        // SAFETY: an open gamepad.
+        let product = unsafe { (self.api.get_gamepad_product)(gamepad) };
+        let format = pcm::Format::for_product(product);
+        let record = std::env::var_os("LARP_PHONE_RECORD")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        match PhoneStream::start(port, format, volume, record, slot) {
+            Ok(stream) => {
+                tracing::info!(
+                    slot,
+                    volume,
+                    speakers,
+                    product = format_args!("{product:#06x}"),
+                    format = format.name(),
+                    path = %path,
+                    "host pads: Steam Controller (2026) phone: the controller plays the phone's sounds (route 6, a \
+                     DualSense's speaker's on the PS5) as sound in its haptics (a PCM stream), and with speakers=true \
+                     they stay on the speakers too (steam_phone, steam_phone_sound, steam_phone_volume)"
+                );
+                self.phone_audio = Some(PhoneAudio { slot, stream });
+            }
+            Err(e) => tracing::warn!(
+                slot,
+                error = %e,
+                "host pads: Steam Controller (2026) phone: no stream, its thread did not start"
+            ),
+        }
+    }
+
     /// `gamepad`'s device opened for tones ([`TonePort`]), and its path.
     fn open_tones(&self, gamepad: Gamepad) -> Result<(TonePort, String), String> {
         let path_of = self.newer.gamepad_path.ok_or("SDL has no SDL_GetGamepadPath")?;
@@ -1265,6 +1343,19 @@ impl Thread<'_> {
     /// does ([`PhoneVoice`]), and stops after [`TONE_FAILS`] failed writes
     /// in a row.
     fn play_tones(&mut self, now: Instant) {
+        if let Some(audio) = &mut self.phone_audio {
+            if let Some(why) = audio.stream.ended() {
+                let slot = audio.slot;
+                self.phone_audio = None;
+                haptics::steam_phone(false, false);
+                tracing::info!(
+                    slot,
+                    "host pads: Steam Controller (2026) phone: no more stream, {why}; the phone's sounds are on the \
+                     speakers again, and the grips buzz while it rings"
+                );
+            }
+            return;
+        }
         let Some(tones) = &mut self.phone_tones else {
             return;
         };
@@ -1298,6 +1389,15 @@ impl Thread<'_> {
     /// Stops the phone's tones (`why`): its sounds go back to the speakers, and
     /// the grips buzz while it rings instead.
     fn stop_tones(&mut self, why: &str) {
+        if let Some(audio) = self.phone_audio.take() {
+            audio.stream.stop();
+            haptics::steam_phone(false, false);
+            tracing::info!(
+                slot = audio.slot,
+                "host pads: Steam Controller (2026) phone: no more stream, {why}; the phone's sounds are on the speakers \
+                 again"
+            );
+        }
         if let Some(tones) = self.phone_tones.take() {
             haptics::steam_phone(false, false);
             tracing::info!(
@@ -1319,7 +1419,7 @@ impl Thread<'_> {
         let since = std::mem::replace(&mut self.phone_read, now);
         let dt = now.saturating_duration_since(since).as_secs_f32();
         let (buzz, ended) = self.phone.update(seen, dt);
-        let tones = self.phone_tones.is_some();
+        let tones = self.phone_tones.is_some() || self.phone_audio.is_some();
         if let Some(seconds) = ended {
             self.haptic_stats.note_phone(seconds);
             if self.phone_logged < PHONE_LOGS {
@@ -1445,6 +1545,9 @@ impl Thread<'_> {
 
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
+        if let Some(audio) = self.phone_audio.take() {
+            audio.stream.stop();
+        }
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };

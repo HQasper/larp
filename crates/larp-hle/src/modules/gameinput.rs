@@ -28,6 +28,7 @@ pub mod mouse;
 mod devices;
 mod haptics;
 mod taps;
+mod pcm;
 mod playstation;
 mod ps5_trigger;
 mod script;

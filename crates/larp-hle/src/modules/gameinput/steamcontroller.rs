@@ -173,10 +173,22 @@ pub(super) enum PhoneMode {
 }
 
 impl PhoneMode {
-    /// Whether the controller plays the phone's sounds as tones.
+    /// Whether the controller plays the phone's sounds (as sound or tones).
     pub(super) fn tones(self) -> bool {
         matches!(self, Self::Both | Self::Controller)
     }
+}
+
+/// How a Steam Controller (2026) plays the phone's sounds
+/// (`steam_phone_sound`), when it does ([`PhoneMode::tones`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PhoneSound {
+    /// As they are: a stream of samples to its haptics (`pcm`). Test D12
+    /// (tones): the ring's tune still came with "wrong tones".
+    Audio,
+    /// As tones at the pitch of the note playing (`tones::PhoneVoice`),
+    /// as in tests D10 to D12.
+    Tones,
 }
 
 /// What the title's haptic sounds and the grips did, for `play.log`: whether
@@ -421,8 +433,9 @@ pub(super) struct Config {
     /// pull; 0 off).
     pub trigger_hold: f32,
     pub phone: PhoneMode,
-    /// The phone's tones' level, or the grips' buzz while it rings, times
-    /// its usual (0 to 2; 0 off).
+    pub phone_sound: PhoneSound,
+    /// The phone's sound's level on the controller (as sound or tones), or
+    /// the grips' buzz while it rings, times its usual (0 to 2; 0 off).
     pub phone_volume: f32,
     pub reader: Reader,
 }
@@ -582,6 +595,7 @@ impl Default for Config {
             trigger_feel: 1.0,
             trigger_hold: 0.05,
             phone: PhoneMode::Both,
+            phone_sound: PhoneSound::Audio,
             phone_volume: 1.0,
             reader: Reader::Larp,
         }
@@ -664,6 +678,14 @@ impl Config {
                 "controller" | "tones_only" | "controller_only" => PhoneMode::Controller,
                 "buzz" | "vibrate" | "rumble" => PhoneMode::Buzz,
                 "off" | "none" | "0" | "tv" => PhoneMode::Off,
+                _ => return false,
+            };
+            true
+        });
+        take("steam_phone_sound", &mut |v| {
+            config.phone_sound = match v.trim().to_ascii_lowercase().as_str() {
+                "audio" | "sound" | "pcm" | "voice" | "stream" => PhoneSound::Audio,
+                "tones" | "tone" => PhoneSound::Tones,
                 _ => return false,
             };
             true
@@ -1306,6 +1328,7 @@ mod tests {
             (PhoneMode::Both, 1.0),
             "the controller plays the phone's sounds, and the speakers too"
         );
+        assert_eq!(config.phone_sound, PhoneSound::Audio, "as sound, not tones");
         assert!(config.wants_triggers());
         assert!(config.turns_camera());
     }
@@ -1380,6 +1403,11 @@ mod tests {
         let (tv, _) = Config::from_ini(&ini(&[("steam_phone", "off")]));
         assert_eq!(tv.phone, PhoneMode::Off);
         assert!(!tv.phone.tones() && !PhoneMode::Buzz.tones());
+        let (tones, refused) = Config::from_ini(&ini(&[("steam_phone_sound", "Tones")]));
+        assert_eq!((tones.phone_sound, refused.len()), (PhoneSound::Tones, 0));
+        let (sound, refused) = Config::from_ini(&ini(&[("steam_phone_sound", "midi")]));
+        let read = (sound.phone_sound, refused.len());
+        assert_eq!(read, (PhoneSound::Audio, 1), "unread: the default");
         let (alone, _) = Config::from_ini(&ini(&[("steam_phone", "Controller")]));
         assert_eq!(alone.phone, PhoneMode::Controller);
         assert!(alone.phone.tones() && PhoneMode::Both.tones());
