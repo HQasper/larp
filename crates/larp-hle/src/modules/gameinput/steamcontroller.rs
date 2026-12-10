@@ -191,6 +191,20 @@ pub(super) enum PhoneSound {
     Tones,
 }
 
+/// The rate the phone's stream goes at over the Puck or Bluetooth
+/// (`steam_phone_rate`); wired it is 16-bit at 8 kHz either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PhoneRate {
+    /// As the connection takes it: 8 kHz over the Puck, 4 kHz over
+    /// Bluetooth.
+    Auto,
+    /// 8 kHz: the sound up to 3.3 kHz.
+    Full,
+    /// 4 kHz: half the reports (steam-controller-live-haptics calls it
+    /// clean on a busy radio), the sound up to 1.65 kHz.
+    Half,
+}
+
 /// What the title's haptic sounds and the grips did, for `play.log`: whether
 /// the sounds are panned between left and right at all, and whether the
 /// grips were.
@@ -206,6 +220,9 @@ pub(super) struct HapticStats {
     /// grip a quarter of full or more above the other.
     rumbling: u32,
     apart: u32,
+    /// Each grip's speed (0 to 1) summed over the readings with the grips
+    /// rumbling: whether one is sent more than the other.
+    grip_sum: [f32; 2],
     /// Trigger clicks begun.
     clicks: u32,
     /// Readings with a trigger motor running, and each side's highest level.
@@ -259,6 +276,9 @@ impl HapticStats {
         if speeds.0.abs_diff(speeds.1) >= 16_384 {
             self.apart += 1;
         }
+        let full = f32::from(u16::MAX);
+        self.grip_sum[0] += f32::from(speeds.0) / full;
+        self.grip_sum[1] += f32::from(speeds.1) / full;
     }
 
     /// Trigger clicks begun in a reading.
@@ -337,7 +357,8 @@ impl HapticStats {
         Some(format!(
             "{} readings with sound, one side at least twice the other in {:.0} % of them; \
              left mean {:.3} max {:.3}, right mean {:.3} max {:.3}; \
-             {} readings with the grips rumbling, one grip a quarter of full above the other in {:.0} % of them; \
+             {} readings with the grips rumbling (left grip mean {:.2}, right {:.2}), one grip a \
+             quarter of full above the other in {:.0} % of them; \
              {} trigger clicks; trigger motors in {} readings, left max {:.2}, right max {:.2}; \
              {} readings in a vehicle; {} phone sounds, the longest {:.1} s; {} phone tones{}; \
              the game's rumble in {} readings, heavy mean {:.2} max {:.2}, light mean {:.2} max {:.2}; \
@@ -349,6 +370,8 @@ impl HapticStats {
             mean(1),
             seen.max[1],
             seen.rumbling,
+            mean_of(seen.grip_sum[0], seen.rumbling),
+            mean_of(seen.grip_sum[1], seen.rumbling),
             percent(seen.apart, seen.rumbling),
             seen.clicks,
             seen.motors,
@@ -434,6 +457,7 @@ pub(super) struct Config {
     pub trigger_hold: f32,
     pub phone: PhoneMode,
     pub phone_sound: PhoneSound,
+    pub phone_rate: PhoneRate,
     /// The phone's sound's level on the controller (as sound or tones), or
     /// the grips' buzz while it rings, times its usual (0 to 2; 0 off).
     pub phone_volume: f32,
@@ -565,7 +589,8 @@ impl Default for Config {
     /// right for the same speeds; its Steam Controller (2026) driver gives
     /// both 0, and SDL 3.4 lets no one else set it. A balance of -0.1 (the
     /// left 1.1 times, the right 0.9 times, about 1.7 dB apart) does much
-    /// the same.
+    /// the same; test D13 still felt the right grip stronger, so -0.2 (1.2
+    /// and 0.8 times, 3.5 dB apart).
     fn default() -> Self {
         Self {
             grips: [
@@ -586,7 +611,7 @@ impl Default for Config {
             invert_y: false,
             rumble_strength: 0.7,
             rumble_mix: 1.0,
-            rumble_balance: -0.1,
+            rumble_balance: -0.2,
             rumble_source: RumbleSource::Both,
             haptics_strength: 1.0,
             haptics_width: 2.0,
@@ -596,6 +621,7 @@ impl Default for Config {
             trigger_hold: 0.05,
             phone: PhoneMode::Both,
             phone_sound: PhoneSound::Audio,
+            phone_rate: PhoneRate::Auto,
             phone_volume: 1.0,
             reader: Reader::Larp,
         }
@@ -686,6 +712,15 @@ impl Config {
             config.phone_sound = match v.trim().to_ascii_lowercase().as_str() {
                 "audio" | "sound" | "pcm" | "voice" | "stream" => PhoneSound::Audio,
                 "tones" | "tone" => PhoneSound::Tones,
+                _ => return false,
+            };
+            true
+        });
+        take("steam_phone_rate", &mut |v| {
+            config.phone_rate = match v.trim().to_ascii_lowercase().as_str() {
+                "auto" => PhoneRate::Auto,
+                "8000" | "8" | "8k" | "8khz" => PhoneRate::Full,
+                "4000" | "4" | "4k" | "4khz" => PhoneRate::Half,
                 _ => return false,
             };
             true
@@ -1316,7 +1351,7 @@ mod tests {
         assert_eq!(config.gyro, Gyro::Aim, "the gyro aims while aiming only");
         assert_eq!(config.reader, Reader::Larp, "larp reads the controller, Steam started or not");
         assert_eq!(config.rumble_source, RumbleSource::Both);
-        assert_eq!(config.rumble_balance, -0.1, "the left grip a little stronger");
+        assert_eq!(config.rumble_balance, -0.2, "the left grip stronger (test D13)");
         assert_eq!(config.rumble_steady, 0.7, "a steady rumble eased");
         assert_eq!(config.rumble_strength, 0.7, "test D11: a little less");
         assert_eq!(config.vehicle_rumble, 0.9, "and in a vehicle less still");
@@ -1329,6 +1364,7 @@ mod tests {
             "the controller plays the phone's sounds, and the speakers too"
         );
         assert_eq!(config.phone_sound, PhoneSound::Audio, "as sound, not tones");
+        assert_eq!(config.phone_rate, PhoneRate::Auto, "the rate by the connection");
         assert!(config.wants_triggers());
         assert!(config.turns_camera());
     }
@@ -1350,7 +1386,7 @@ mod tests {
             ("steam_invert_y", "1"),
             ("steam_rumble_strength", "0.5"),
             ("steam_rumble_mix", "1.5"),
-            ("steam_rumble_balance", "-0.2"),
+            ("steam_rumble_balance", "-0.3"),
             ("steam_reader", "steam_input"),
             ("steam_rumble_source", "Haptics"),
             ("steam_haptics_strength", "1.5"),
@@ -1376,7 +1412,7 @@ mod tests {
         assert!(config.invert_y);
         assert_eq!(config.rumble_strength, 0.5);
         assert_eq!(config.rumble_mix, 1.0, "out of range keeps the default");
-        assert_eq!(config.rumble_balance, -0.2);
+        assert_eq!(config.rumble_balance, -0.3);
         assert_eq!(config.reader, Reader::Steam);
         assert_eq!(config.rumble_source, RumbleSource::Haptics);
         assert_eq!(config.haptics_strength, 1.5);
@@ -1408,6 +1444,13 @@ mod tests {
         let (sound, refused) = Config::from_ini(&ini(&[("steam_phone_sound", "midi")]));
         let read = (sound.phone_sound, refused.len());
         assert_eq!(read, (PhoneSound::Audio, 1), "unread: the default");
+        let rates = [("4000", PhoneRate::Half), ("8k", PhoneRate::Full), ("Auto", PhoneRate::Auto)];
+        for (value, rate) in rates {
+            let (config, refused) = Config::from_ini(&ini(&[("steam_phone_rate", value)]));
+            assert_eq!((config.phone_rate, refused.len()), (rate, 0), "{value}");
+        }
+        let (fast, refused) = Config::from_ini(&ini(&[("steam_phone_rate", "16000")]));
+        assert_eq!((fast.phone_rate, refused.len()), (PhoneRate::Auto, 1), "unread: the default");
         let (alone, _) = Config::from_ini(&ini(&[("steam_phone", "Controller")]));
         assert_eq!(alone.phone, PhoneMode::Controller);
         assert!(alone.phone.tones() && PhoneMode::Both.tones());
@@ -1611,8 +1654,9 @@ mod tests {
         // from the haptic sounds, not the title's two motors).
         let (left, right) = config.rumble(0, FULL);
         assert_eq!((left, right), (26_214, 26_214));
-        // In the grips, a little toward the left by default (rumble_balance).
-        assert_eq!(config.game_rumble(0, FULL), (28_835, 23_593));
+        // In the grips, toward the left by default (rumble_balance -0.2:
+        // 1.2 and 0.8 times).
+        assert_eq!(config.game_rumble(0, FULL), (31_457, 20_971));
         // Both motors full: both grips at the strength.
         assert_eq!(config.rumble(FULL, FULL), (52_428, 52_428));
         // Silence stays silence.
@@ -1821,8 +1865,8 @@ mod tests {
         assert!(line.contains("left mean 0.300 max 0.400, right mean 0.250 max 0.400;"), "{line}");
         assert!(
             line.contains(
-                "2 readings with the grips rumbling, one grip a quarter of full above the other in 50 % of them; \
-                 0 trigger clicks;"
+                "2 readings with the grips rumbling (left grip mean 0.46, right 0.31), one grip a \
+                 quarter of full above the other in 50 % of them; 0 trigger clicks;"
             ),
             "{line}"
         );

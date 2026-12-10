@@ -1284,7 +1284,8 @@ impl Thread<'_> {
 
     /// Starts streaming the phone's sounds to the Steam Controller (2026) in
     /// `slot` (`gamepad`, its device open as `port` at `path`), in the format
-    /// its connection takes ([`pcm::Format::for_product`]), written down
+    /// its connection takes ([`pcm::Format::for_product`]) at the rate
+    /// `steam_phone_rate` asks for, written down
     /// where `LARP_PHONE_RECORD` says; says how. `phone_audio` stays empty if
     /// its thread does not start.
     fn stream_phone(
@@ -1298,7 +1299,7 @@ impl Thread<'_> {
         let volume = self.steam_config.phone_volume;
         // SAFETY: an open gamepad.
         let product = unsafe { (self.api.get_gamepad_product)(gamepad) };
-        let format = pcm::Format::for_product(product);
+        let format = pcm::Format::for_product(product).at(self.steam_config.phone_rate);
         let record = std::env::var_os("LARP_PHONE_RECORD")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from);
@@ -1313,7 +1314,8 @@ impl Thread<'_> {
                     path = %path,
                     "host pads: Steam Controller (2026) phone: the controller plays the phone's sounds (route 6, a \
                      DualSense's speaker's on the PS5) as sound in its haptics (a PCM stream), and with speakers=true \
-                     they stay on the speakers too (steam_phone, steam_phone_sound, steam_phone_volume)"
+                     they stay on the speakers too (steam_phone, steam_phone_sound, steam_phone_volume, \
+                     steam_phone_rate)"
                 );
                 self.phone_audio = Some(PhoneAudio { slot, stream });
             }

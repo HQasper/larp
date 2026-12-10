@@ -18,18 +18,33 @@
 //!
 //! Over the Puck the controller takes µ-law only (16-bit is too much for
 //! its radio, both projects say); wired, 16-bit; over Bluetooth µ-law at
-//! 4 kHz. Only the Puck has been tried with larp.
+//! 4 kHz (`steam_phone_rate` picks 8 or 4 kHz for those two). Only the
+//! Puck has been tried with larp.
+//!
+//! Over the Puck the controller took a report every 4.0 ms at most (test
+//! D13: 250 a second, 7750 samples a second), and a write waited until it
+//! did. Sent every 3.875 ms, the stream fell behind, piled the sound up and
+//! cut it back every 4.7 s of sound, with a splice and a short report each
+//! time (the "very little crackling / popping" heard). So the stream goes
+//! at the controller's pace: it measures the time a report takes and takes
+//! the sound that much faster (resampled: the pitch is kept if the
+//! controller plays the samples as they come, which the little crackle in
+//! D13 suggests), and a little faster or slower to keep about 30 ms in
+//! hand. Only a long hold (150 ms in hand) is still cut, with a fade.
 //!
 //! [`Shaper`] turns the `Pad` group's samples (48 kHz, one channel) into
 //! the stream's: a high-pass (the controller is to sound like a speaker,
-//! not rumble), an anti-alias low-pass, every sixth sample, a fixed gain
-//! (the phone's sounds are quiet, about -20 to -45 dBFS) and a peak limiter.
-//! [`Streamer`] keeps a little of it in hand and hands out the reports at
-//! the packet rate, from the first sound on, until 0.3 s of quiet.
+//! not rumble), an anti-alias low-pass, every sixth sample (or one between
+//! two, at the pace's rate), a fixed gain (the phone's sounds are quiet,
+//! about -20 to -45 dBFS) and a peak limiter. [`Streamer`] keeps a little
+//! of it in hand and hands out the reports at the packet rate or the
+//! controller's pace, from the first sound on, until 0.3 s of quiet.
 //! `PhoneStream` runs that on a thread of its own, which writes the
 //! reports to the controller's HID device (`tones::TonePort`).
 
 use std::collections::VecDeque;
+
+use super::steamcontroller::PhoneRate;
 
 /// The reports' ids, length and the actuator groups the samples go to.
 const PCM_MODE: u8 = 0x86;
@@ -58,6 +73,16 @@ impl Format {
             0x1302 => Self::Linear8k,
             0x1303 => Self::Ulaw4k,
             _ => Self::Ulaw8k,
+        }
+    }
+
+    /// This format at the rate `steam_phone_rate` asks for: µ-law (the
+    /// Puck, Bluetooth) at 8 or 4 kHz; a cable stays 16-bit.
+    pub(super) fn at(self, rate: PhoneRate) -> Self {
+        match (self, rate) {
+            (Self::Linear8k, _) | (_, PhoneRate::Auto) => self,
+            (_, PhoneRate::Full) => Self::Ulaw8k,
+            (_, PhoneRate::Half) => Self::Ulaw4k,
         }
     }
 
@@ -195,19 +220,28 @@ const HIGH_PASS_HZ: f64 = 150.0;
 const LOW_PASS_SHARE: f64 = 0.4125;
 const BUTTERWORTH_Q: [f64; 3] = [0.517_638_1, std::f64::consts::FRAC_1_SQRT_2, 1.931_851_7];
 /// The gain the phone's sounds get (dB), before `steam_phone_volume`: a
-/// sound at -24 dBFS (where test D10's tones reached their loudest) comes
-/// to full scale; the limiter keeps the louder ones there.
-const BASE_GAIN_DB: f32 = 24.0;
+/// sound at -22 dBFS comes to full scale; the limiter keeps the louder
+/// ones there. 24 dB was "a very little too loud" (test D13).
+const BASE_GAIN_DB: f32 = 22.0;
 /// The limiter: the loudest the stream peaks at (of full scale), and how
 /// fast it lets go (its envelope falls to a tenth in about 80 ms).
 const CEILING: f32 = 0.9;
 const RELEASE_S: f32 = 0.035;
+/// The most the sound is taken faster or slower than its rate.
+const RATIO_RANGE: (f64, f64) = (0.9, 1.15);
 
 /// The `Pad` group's samples as the stream's: filtered, every n-th sample,
 /// with gain and a limiter, as 16-bit samples.
 pub(super) struct Shaper {
-    every: usize,
-    count: usize,
+    /// Samples in a sample out at the stream's rate; times `ratio`, which
+    /// [`Streamer`] sets above 1 to take the sound faster (the controller
+    /// takes the reports slower than their rate).
+    step: f64,
+    pub(super) ratio: f64,
+    /// Samples in until the next sample out, and the last one filtered (a
+    /// sample out between two in is drawn between them).
+    until: f64,
+    previous: f64,
     high: Biquad,
     low: [Biquad; 3],
     gain: f32,
@@ -229,8 +263,10 @@ impl Shaper {
         let gain = 10f32.powf(BASE_GAIN_DB / 20.0) * volume.clamp(0.0, 2.0);
         let out_rate = format.rate() as f32;
         Self {
-            every: (rate_in / format.rate()).max(1) as usize,
-            count: 0,
+            step: (rate / f64::from(format.rate())).max(1.0),
+            ratio: 1.0,
+            until: (rate / f64::from(format.rate())).max(1.0),
+            previous: 0.0,
             high: Biquad::high_pass(HIGH_PASS_HZ, rate, std::f64::consts::FRAC_1_SQRT_2),
             low: BUTTERWORTH_Q.map(|q| Biquad::low_pass(low, rate, q)),
             gain,
@@ -249,12 +285,16 @@ impl Shaper {
             let sample = if sample.is_finite() { f64::from(sample) } else { 0.0 };
             let [first, second, third] = &mut self.low;
             let filtered = third.run(second.run(first.run(self.high.run(sample))));
-            self.count += 1;
-            if self.count < self.every {
+            let previous = std::mem::replace(&mut self.previous, filtered);
+            self.until -= 1.0;
+            if self.until > 0.0 {
                 continue;
             }
-            self.count = 0;
-            let value = filtered as f32 * self.gain;
+            // Due `until` (-1 to 0) samples from this one: between it and
+            // the one before.
+            let value = filtered + (filtered - previous) * self.until;
+            self.until += (self.step * self.ratio.clamp(RATIO_RANGE.0, RATIO_RANGE.1)).max(1.0);
+            let value = value as f32 * self.gain;
             self.envelope = value.abs().max(self.envelope * self.release);
             let value = if self.envelope > CEILING {
                 self.limited += 1;
@@ -270,19 +310,38 @@ impl Shaper {
     }
 }
 
-/// What the stream keeps in hand (s): before it begins; the most, past
-/// which it is cut back to [`KEEP_S`] (after a stall); and how late the
-/// next report may be before the pace starts again from now.
+/// What the stream keeps in hand (s): before it begins; what its pace
+/// aims at; the most, past which it is cut back to [`KEEP_S`] (after the
+/// thread or the controller held it up for long).
 const LEAD_S: f64 = 0.024;
-const MOST_S: f64 = 0.12;
+const AIM_S: f64 = 0.03;
+const MOST_S: f64 = 0.15;
 const KEEP_S: f64 = 0.04;
-const RESYNC_S: f64 = 0.05;
+/// A cut fades from the sound it leaves into the sound it goes on with
+/// over this (s), so it makes no click.
+const SPLICE_S: f64 = 0.004;
+/// Reports' time late past which the stream goes on from now: the
+/// controller (or the thread) held it up. The reports missed are not sent
+/// in a rush, which the controller would only hold up too.
+const LATE_REPORTS: f64 = 2.0;
+/// How far the measured pace and the level in hand move toward each new
+/// reading, a report (about 1 s and 0.25 s at 8 kHz).
+const PACE_FOLLOW: f64 = 1.0 / 256.0;
+const LEVEL_FOLLOW: f64 = 1.0 / 64.0;
+/// How much faster the sound is taken for the pace: the controller's time
+/// a report over the reports' own, within these bounds.
+const PACE_RANGE: (f64, f64) = (1.0, 1.1);
+/// And for the level in hand: 2 % faster at twice [`AIM_S`], within these
+/// bounds (slower only a little: a stream begins below the aim).
+const LEVEL_GAIN: f64 = 0.02;
+const LEVEL_RANGE: (f64, f64) = (0.995, 1.03);
 /// Samples below this are quiet (-50 dBFS, after the gain); the stream
 /// ends after [`QUIET_END_S`] of them and begins again at the next sound.
 const QUIET: u16 = 104;
 const QUIET_END_S: f64 = 0.3;
 
-/// The stream's samples in hand, handed out as reports at the packet rate.
+/// The stream's samples in hand, handed out as reports at the packet rate
+/// or the controller's pace, whichever is slower.
 pub(super) struct Streamer {
     format: Format,
     pub(super) shaper: Shaper,
@@ -292,10 +351,20 @@ pub(super) struct Streamer {
     /// Quiet sent in a row (s), and the last sample sent.
     quiet: f64,
     last: i16,
+    /// The controller's time a report (s), as measured while streaming
+    /// (kept from one stream to the next), and the last call that made
+    /// reports: when, and how many.
+    pub(super) pace: f64,
+    made: Option<(f64, usize)>,
+    /// The samples in hand, followed.
+    level: f64,
     /// For `play.log`: reports made, those short of samples (filled in,
-    /// fading), and samples dropped after a stall.
+    /// fading), times the stream was held up and went on from now, and
+    /// cuts after a long hold with the samples they dropped.
     pub(super) reports: u64,
     pub(super) short: u64,
+    pub(super) held: u64,
+    pub(super) cuts: u64,
     pub(super) dropped: u64,
 }
 
@@ -308,8 +377,13 @@ impl Streamer {
             next: None,
             quiet: 0.0,
             last: 0,
+            pace: format.period(),
+            made: None,
+            level: 0.0,
             reports: 0,
             short: 0,
+            held: 0,
+            cuts: 0,
             dropped: 0,
         }
     }
@@ -328,10 +402,24 @@ impl Streamer {
             }
         }
         if self.queue.len() > self.samples_for(MOST_S) {
-            let extra = self.queue.len() - self.samples_for(KEEP_S);
-            self.queue.drain(..extra);
-            self.dropped += extra as u64;
+            self.cut();
         }
+    }
+
+    /// Cuts what is in hand back to [`KEEP_S`], fading from the samples
+    /// that would have come next into those it goes on with.
+    fn cut(&mut self) {
+        let keep = self.samples_for(KEEP_S);
+        let extra = self.queue.len().saturating_sub(keep);
+        let fade = self.samples_for(SPLICE_S).min(keep);
+        let leaving: Vec<i16> = self.queue.iter().take(fade).copied().collect();
+        self.queue.drain(..extra);
+        for (at, (sample, from)) in self.queue.iter_mut().zip(leaving).enumerate() {
+            let into = (at + 1) as f32 / (fade + 1) as f32;
+            *sample = (f32::from(*sample) * into + f32::from(from) * (1.0 - into)).round() as i16;
+        }
+        self.cuts += 1;
+        self.dropped += extra as u64;
     }
 
     /// Whether a sound is in hand or streaming.
@@ -345,18 +433,35 @@ impl Streamer {
     }
 
     /// The reports due by `now` (s) onto `out`, their samples onto `sent`.
+    /// A write waits while the controller has not taken the report before,
+    /// so the time between calls tells its pace.
     pub(super) fn due(&mut self, now: f64, out: &mut Vec<[u8; REPORT_BYTES]>, sent: &mut Vec<i16>) {
         let count = self.format.samples();
         let period = self.format.period();
         let mut next = match self.next {
-            Some(next) if now - next > RESYNC_S => now,
+            Some(next) if now - next > LATE_REPORTS * period => {
+                // Held up: go on from now. The sound in hand waits, and the
+                // pace (below) takes it up.
+                self.held += 1;
+                now
+            }
+            Some(next) if next > now => return,
             Some(next) => next,
             None if self.queue.len() >= self.samples_for(LEAD_S) => {
                 self.quiet = 0.0;
+                self.made = None;
+                self.level = self.queue.len() as f64;
                 now
             }
             None => return,
         };
+        // The controller's pace: the time since the last call that made
+        // reports, a report it made.
+        if let Some((then, made)) = self.made {
+            let per = ((now - then) / made as f64).clamp(period * 0.8, period * 1.25);
+            self.pace += (per - self.pace) * (PACE_FOLLOW * made as f64).min(1.0);
+        }
+        let mut made = 0;
         while next <= now {
             let mut samples = [0i16; 31];
             let have = self.queue.len().min(count);
@@ -382,13 +487,22 @@ impl Streamer {
             out.push(samples_report(self.format, samples));
             sent.extend_from_slice(samples);
             self.reports += 1;
+            made += 1;
+            self.level += (self.queue.len() as f64 - self.level) * LEVEL_FOLLOW;
             next += period;
             if self.quiet >= QUIET_END_S {
                 self.next = None;
+                self.made = None;
                 self.last = 0;
                 return;
             }
         }
+        let aim = self.samples_for(AIM_S) as f64;
+        let pace = (self.pace / period).clamp(PACE_RANGE.0, PACE_RANGE.1);
+        let level =
+            (1.0 + LEVEL_GAIN * (self.level - aim) / aim).clamp(LEVEL_RANGE.0, LEVEL_RANGE.1);
+        self.shaper.ratio = pace * level;
+        self.made = Some((now, made));
         self.next = Some(next);
     }
 }
@@ -627,12 +741,19 @@ mod stream {
                     tracing::info!(
                         slot,
                         "host pads: Steam Controller (2026) phone stream, last 30 s: {} reports ({:.1} s of sound), \
-                         {} written, {} short of samples, {} samples dropped after a stall; the loudest at {:.1} \
+                         {} written; the controller took one every {:.3} ms (due every {:.3}), so \
+                         the sound is taken {:.1} % faster; {} short of samples (the game's audio late), \
+                         held up {} times, {} cuts after a long hold ({} samples); the loudest at {:.1} \
                          dBFS, {:.0} % of the samples turned down by the limiter",
                         streamer.reports,
                         streamer.reports as f64 * format.period(),
                         written,
+                        streamer.pace * 1000.0,
+                        format.period() * 1000.0,
+                        (shaper.ratio - 1.0) * 100.0,
                         streamer.short,
+                        streamer.held,
+                        streamer.cuts,
                         streamer.dropped,
                         20.0 * shaper.loudest.max(1e-6).log10(),
                         100.0 * shaper.limited as f64 / shaper.out.max(1) as f64,
@@ -640,6 +761,8 @@ mod stream {
                 }
                 streamer.reports = 0;
                 streamer.short = 0;
+                streamer.held = 0;
+                streamer.cuts = 0;
                 streamer.dropped = 0;
                 streamer.shaper.loudest = 0.0;
                 streamer.shaper.limited = 0;
@@ -715,6 +838,10 @@ mod tests {
         assert_eq!(Format::for_product(0x1305), Format::Ulaw8k, "a Steam Machine's own puck");
         assert_eq!(Format::for_product(0x1302), Format::Linear8k, "a cable");
         assert_eq!(Format::for_product(0x1303), Format::Ulaw4k, "Bluetooth");
+        assert_eq!(Format::Ulaw8k.at(PhoneRate::Half), Format::Ulaw4k, "4 kHz over the Puck");
+        assert_eq!(Format::Ulaw4k.at(PhoneRate::Full), Format::Ulaw8k, "8 kHz over Bluetooth");
+        assert_eq!(Format::Linear8k.at(PhoneRate::Half), Format::Linear8k, "a cable stays 16-bit");
+        assert_eq!(Format::Ulaw4k.at(PhoneRate::Auto), Format::Ulaw4k);
         assert!((Format::Ulaw8k.period() - 0.003_875).abs() < 1e-9, "31 samples at 8 kHz");
         assert!((Format::Linear8k.period() - 0.001_875).abs() < 1e-9);
         assert!((Format::Ulaw4k.period() - 0.007_75).abs() < 1e-9);
@@ -747,9 +874,9 @@ mod tests {
         let mut shaper = Shaper::new(RATE, Format::Ulaw8k, 1.0);
         shaper.push(&sine(440.0, 0.01, RATE as usize), &mut out);
         assert_eq!(out.len(), 8000, "8 kHz out of 48");
-        // -40 dBFS, 24 dB up: -16 dBFS.
+        // -40 dBFS, 22 dB up: -18 dBFS.
         let peak = f32::from(peak_of(&out, 800)) / 32767.0;
-        assert!((20.0 * peak.log10() + 16.0).abs() < 0.5, "{peak}");
+        assert!((20.0 * peak.log10() + 18.0).abs() < 0.5, "{peak}");
         let mut out = VecDeque::new();
         let mut shaper = Shaper::new(RATE, Format::Ulaw8k, 1.0);
         shaper.push(&sine(440.0, 0.5, RATE as usize), &mut out);
@@ -760,7 +887,7 @@ mod tests {
         let mut quieter = Shaper::new(RATE, Format::Ulaw8k, 0.5);
         quieter.push(&sine(440.0, 0.01, RATE as usize), &mut out);
         let peak = f32::from(peak_of(&out, 800)) / 32767.0;
-        assert!((20.0 * peak.log10() + 22.0).abs() < 0.5, "volume 0.5: 6 dB less, {peak}");
+        assert!((20.0 * peak.log10() + 24.0).abs() < 0.5, "volume 0.5: 6 dB less, {peak}");
     }
 
     #[test]
@@ -781,6 +908,17 @@ mod tests {
         let odd = [f32::NAN, f32::INFINITY, 0.0, 0.0, 0.0, 0.0];
         Shaper::new(RATE, Format::Ulaw8k, 1.0).push(&odd, &mut out);
         assert_eq!(out, [0], "not a number: silence");
+    }
+
+    #[test]
+    fn the_shaper_takes_the_sound_faster_between_samples_at_the_same_level() {
+        let mut out = VecDeque::new();
+        let mut shaper = Shaper::new(RATE, Format::Ulaw8k, 1.0);
+        shaper.ratio = 4.0 / 3.875;
+        shaper.push(&sine(440.0, 0.01, RATE as usize), &mut out);
+        assert!(out.len().abs_diff(7750) <= 1, "a second in, 7750 out: {}", out.len());
+        let peak = f32::from(peak_of(&out, 800)) / 32767.0;
+        assert!((20.0 * peak.log10() + 18.0).abs() < 0.5, "the level kept: {peak}");
     }
 
     /// A streamer fed `seconds` of a 440 Hz tone at -30 dBFS.
@@ -820,15 +958,18 @@ mod tests {
     fn a_short_report_fades_and_a_long_quiet_ends_the_stream() {
         let mut streamer = fed(0.03);
         let (mut out, mut sent) = (Vec::new(), Vec::new());
-        // About 240 samples in hand: 7 full reports, then short ones.
-        streamer.due(0.0, &mut out, &mut sent);
-        streamer.due(0.03, &mut out, &mut sent);
+        // About 240 samples in hand and no more: 7 full reports, then a
+        // short one.
+        let mut now = 0.0;
+        while streamer.short == 0 && now < 0.1 {
+            streamer.due(now, &mut out, &mut sent);
+            now += 0.004;
+        }
         assert_eq!(out.len(), 8);
-        assert!(streamer.short >= 1);
+        assert_eq!(streamer.short, 1);
         let tail = &sent[sent.len() - 8..];
         let fading = tail.windows(2).all(|w| w[1].unsigned_abs() <= w[0].unsigned_abs());
         assert!(fading, "fading: {tail:?}");
-        let mut now = 0.03;
         while now < 0.5 {
             now += 0.004;
             streamer.due(now, &mut out, &mut sent);
@@ -843,14 +984,104 @@ mod tests {
     }
 
     #[test]
-    fn a_stall_drops_the_backlog_and_a_late_call_starts_the_pace_again() {
+    fn past_150_ms_in_hand_it_is_cut_back_and_a_late_call_goes_on_from_now() {
         let mut streamer = fed(0.3);
-        assert!(streamer.dropped > 0, "past 120 ms in hand");
+        assert_eq!(streamer.cuts, 1, "past 150 ms in hand");
+        assert!(streamer.dropped > 1900, "{}", streamer.dropped);
         assert_eq!(streamer.queue.len(), 320, "40 ms kept");
         let (mut out, mut sent) = (Vec::new(), Vec::new());
         streamer.due(0.0, &mut out, &mut sent);
         streamer.due(0.2, &mut out, &mut sent);
         assert_eq!(out.len(), 2, "200 ms late: one report, from now on");
+        assert_eq!(streamer.held, 1);
         assert!(streamer.next_due().is_some_and(|due| (due - 0.203_875).abs() < 1e-9));
+    }
+
+    /// The largest step between two samples sent, over the largest sample:
+    /// a 440 Hz tone at 8 kHz steps 0.36 of its peak at most; a cut without
+    /// a fade can jump twice its peak.
+    fn largest_step(sent: &[i16]) -> f32 {
+        let peak = sent.iter().map(|s| s.unsigned_abs()).max().unwrap_or(1).max(1);
+        let step = sent
+            .windows(2)
+            .map(|w| (i32::from(w[1]) - i32::from(w[0])).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        step as f32 / f32::from(peak)
+    }
+
+    /// A 440 Hz tone streamed for `seconds` as the thread does it: each
+    /// turn takes the game's audio so far, and a write waits until the
+    /// controller has taken the report before, which takes it `device` (s;
+    /// 0 at once); `hold` holds the thread up once (from, how long). The
+    /// streamer, its numbers counted from `from` (s), and the samples sent
+    /// from then.
+    fn stream_for(
+        seconds: f64,
+        device: f64,
+        hold: Option<(f64, f64)>,
+        from: f64,
+    ) -> (Streamer, Vec<i16>) {
+        let tone = sine(440.0, 0.03, ((seconds + 1.0) * f64::from(RATE)) as usize);
+        let mut streamer = Streamer::new(RATE, Format::Ulaw8k, 1.0);
+        let (mut out, mut sent) = (Vec::new(), Vec::new());
+        let (mut now, mut fed, mut free, mut hold, mut counting) = (0.0f64, 0, 0.0f64, hold, false);
+        while now < seconds {
+            if !counting && now >= from {
+                counting = true;
+                (streamer.short, streamer.held, streamer.cuts, streamer.dropped) = (0, 0, 0, 0);
+                sent.clear();
+            }
+            if let Some((at, long)) = hold
+                && now >= at
+            {
+                now += long;
+                hold = None;
+            }
+            // The game's audio comes in 10 ms pieces as it plays.
+            let played = (now * f64::from(RATE)) as usize / 480 * 480;
+            if played > fed {
+                streamer.feed(&tone[fed..played]);
+                fed = played;
+            }
+            streamer.due(now, &mut out, &mut sent);
+            for _ in out.drain(..) {
+                now = now.max(free);
+                free = now + device;
+            }
+            now = match streamer.next_due() {
+                Some(due) => now.max(due) + 0.000_05,
+                None => now + 0.002,
+            };
+        }
+        (streamer, sent)
+    }
+
+    #[test]
+    fn the_stream_keeps_the_controllers_pace_and_cuts_nothing() {
+        // Test D13: over the Puck the controller took a report every 4.0 ms
+        // at most; sent every 3.875 ms, the stream fell behind and cut the
+        // sound back every 4.7 s of sound, a short report after each cut.
+        let (streamer, sent) = stream_for(20.0, 0.004, None, 8.0);
+        assert_eq!((streamer.short, streamer.cuts), (0, 0), "nothing short, nothing cut");
+        assert!((streamer.pace - 0.004).abs() < 0.000_05, "its pace: {}", streamer.pace);
+        let faster = streamer.shaper.ratio;
+        assert!((faster - 4.0 / 3.875).abs() < 0.003, "the sound taken 3.2 % faster: {faster}");
+        let in_hand = streamer.queue.len();
+        assert!(in_hand < streamer.samples_for(0.07), "{in_hand} in hand");
+        assert!(largest_step(&sent) < 0.45, "no click: {}", largest_step(&sent));
+        // A controller that takes the reports at once: the sound as it is.
+        let (streamer, sent) = stream_for(20.0, 0.0, None, 8.0);
+        assert_eq!((streamer.short, streamer.cuts, streamer.held), (0, 0, 0));
+        assert!((streamer.shaper.ratio - 1.0).abs() < 0.006, "{}", streamer.shaper.ratio);
+        assert!(largest_step(&sent) < 0.45, "no click: {}", largest_step(&sent));
+    }
+
+    #[test]
+    fn a_long_hold_is_cut_back_once_with_a_fade() {
+        let (streamer, sent) = stream_for(6.0, 0.0, Some((3.0, 0.25)), 2.0);
+        assert_eq!(streamer.cuts, 1, "held 250 ms: cut back once");
+        assert_eq!(streamer.short, 0);
+        assert!(largest_step(&sent) < 0.45, "faded across: {}", largest_step(&sent));
     }
 }
