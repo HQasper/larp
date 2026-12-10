@@ -42,10 +42,13 @@
 //! for the pad speaker is playing ([`take_phone_sound`]), wherever it goes: a
 //! Steam Controller (2026), which has no speaker, buzzes its grips while the
 //! phone rings, the sound staying on the TV. Or, as its haptics can play
-//! tones, the `Pad` group plays on it instead of the TV ([`steam_phone`]):
-//! route 6 goes to `Pad` while it does, and the hook keeps the group's
-//! frames, mixed to one channel, for SDL's thread ([`take_phone_audio`]),
-//! which turns them into tones (`tones::PhoneVoice`).
+//! tones, the `Pad` group plays on it ([`steam_phone`]): route 6 goes to
+//! `Pad` while it does, and the hook keeps the group's frames, mixed to one
+//! channel, for SDL's thread ([`take_phone_audio`]), which turns them into
+//! tones (`tones::PhoneVoice`). The group is heard on the TV too unless the
+//! controller alone is to play it: the hook adds each of its frames to the
+//! main mix (group 0, where the Xbox build sends route 6, as its route 2),
+//! in front of the main mix's own output step ([`Echo`]).
 //!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
@@ -249,15 +252,74 @@ static STEAM_PHONE: AtomicBool = AtomicBool::new(false);
 static PHONE_AUDIO: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 /// Half a second of the `Pad` group's samples: what is older is dropped.
 const PHONE_AUDIO_MAX: usize = RATE as usize / 2;
+/// Whether the `Pad` group is heard on the TV too while a Steam Controller
+/// (2026) plays it, the main mix (group 0 of its manager; 0: none yet),
+/// the group's frames not yet added there, and whether the main mix's
+/// first frame with them was described.
+static PHONE_SPEAKERS: AtomicBool = AtomicBool::new(false);
+static MAIN_GROUP: AtomicUsize = AtomicUsize::new(0);
+static ECHO: Mutex<Echo> = Mutex::new(Echo::new());
+static MAIN_DESCRIBED: AtomicBool = AtomicBool::new(false);
+/// The `Pad` group's frames kept for the main mix: the mixer may step the
+/// main mix before or after the `Pad` group in a frame, so one may wait a
+/// frame; past this many the oldest is dropped.
+const ECHO_FRAMES: usize = 4;
 
-/// Sends route 6 to the `Pad` group for a Steam Controller (2026) (`on`) or
-/// back to the TV; whether the group's sounds can reach it at all, that is
-/// whether the route stub is in (the group itself is made when the title
-/// sets its audio up; until then route 6 stays on the TV).
-pub(super) fn steam_phone(on: bool) -> bool {
+/// The `Pad` group's stereo frames on their way to the main mix, oldest
+/// first.
+struct Echo {
+    frames: [[f32; 2 * FRAME]; ECHO_FRAMES],
+    first: usize,
+    count: usize,
+}
+
+impl Echo {
+    const fn new() -> Self {
+        Self { frames: [[0.0; 2 * FRAME]; ECHO_FRAMES], first: 0, count: 0 }
+    }
+
+    /// Keeps a frame (left, then right), dropping the oldest when full.
+    fn push(&mut self, left: &[f32], right: &[f32]) {
+        if self.count == ECHO_FRAMES {
+            self.first = (self.first + 1) % ECHO_FRAMES;
+            self.count -= 1;
+        }
+        let frame = &mut self.frames[(self.first + self.count) % ECHO_FRAMES];
+        frame[..FRAME].copy_from_slice(&left[..FRAME]);
+        frame[FRAME..].copy_from_slice(&right[..FRAME]);
+        self.count += 1;
+    }
+
+    /// The oldest frame kept, taken.
+    fn pop(&mut self) -> Option<[f32; 2 * FRAME]> {
+        if self.count == 0 {
+            return None;
+        }
+        let frame = self.frames[self.first];
+        self.first = (self.first + 1) % ECHO_FRAMES;
+        self.count -= 1;
+        Some(frame)
+    }
+
+    fn clear(&mut self) {
+        self.count = 0;
+    }
+}
+
+/// Sends route 6 to the `Pad` group for a Steam Controller (2026) (`on`),
+/// the group heard on the TV too when `speakers` says so ([`Echo`]), or
+/// back to the TV alone; whether the group's sounds can reach the
+/// controller at all, that is whether the route stub is in (the group
+/// itself is made when the title sets its audio up; until then route 6
+/// stays on the TV).
+pub(super) fn steam_phone(on: bool, speakers: bool) -> bool {
+    PHONE_SPEAKERS.store(on && speakers, Ordering::Release);
     STEAM_PHONE.store(on, Ordering::Release);
     if !on {
         PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if !(on && speakers) {
+        ECHO.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     refresh_route_six();
     HOOKED.load(Ordering::Acquire) && ROUTE_SLOT.load(Ordering::Acquire) != 0
@@ -528,6 +590,11 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
                     &PAD_DESCRIBED,
                     "haptics: first Pad (speaker) frame",
                 );
+            } else if group != 0
+                && PHONE_SPEAKERS.load(Ordering::Relaxed)
+                && MAIN_GROUP.load(Ordering::Relaxed) == group
+            {
+                add_echo(group);
             }
         }
     }
@@ -587,11 +654,59 @@ unsafe fn take(
         }
         if phone && STEAM_PHONE.load(Ordering::Relaxed) {
             note_phone_audio(left, right);
+            if PHONE_SPEAKERS.load(Ordering::Relaxed) {
+                ECHO.lock().unwrap_or_else(|e| e.into_inner()).push(left, right);
+            }
         }
         if ACTIVE.load(Ordering::Relaxed)
             && let Some(ring) = ring.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         {
             ring.push(left, right);
+        }
+    }
+}
+
+/// Adds the oldest `Pad` frame kept ([`Echo`]) to the main mix `group`'s
+/// first two channels (its front left and right; one channel takes both
+/// halves), in front of its output step: the phone heard on the TV too.
+///
+/// # Safety
+/// `group` is the title's main mix, during its output step.
+unsafe fn add_echo(group: usize) {
+    let Some(frame) = ECHO.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+        return;
+    };
+    // SAFETY: fields of the title's group; its buffers hold FRAME floats
+    // each, which the output step reads after us.
+    unsafe {
+        let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
+        if !MAIN_DESCRIBED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                group = format_args!("{group:#x}"),
+                channels,
+                "haptics: the Pad group (the phone) is heard on the TV too: added to the main mix"
+            );
+        }
+        if channels == 0 {
+            return;
+        }
+        let buffers = (group + GROUP_BUFFERS) as *const *mut f32;
+        let left = *buffers;
+        let right = if channels >= 2 { *buffers.add(1) } else { left };
+        if left.is_null() || right.is_null() {
+            return;
+        }
+        let left = std::slice::from_raw_parts_mut(left, FRAME);
+        if channels == 1 {
+            for (at, sample) in left.iter_mut().enumerate() {
+                *sample += 0.5 * (frame[at] + frame[FRAME + at]);
+            }
+            return;
+        }
+        let right = std::slice::from_raw_parts_mut(right, FRAME);
+        for at in 0..FRAME {
+            left[at] += frame[at];
+            right[at] += frame[FRAME + at];
         }
     }
 }
@@ -659,6 +774,9 @@ unsafe fn make_pad_group(base: usize, manager: usize) {
         register(manager, group);
         let id = ((group - groups) / GROUP_SIZE) as u32;
         PAD_ID.store(id, Ordering::Relaxed);
+        // Group 0, the main mix: route 2's group, and route 6's on the Xbox
+        // build (the route switch's entries for both return 0).
+        MAIN_GROUP.store(groups, Ordering::Release);
         PAD_GROUP.store(group, Ordering::Release);
         refresh_route_six();
         tracing::info!(
@@ -1606,6 +1724,28 @@ mod tests {
         // It ends before the route's u32 (page + 64, the stub at page + 32).
         assert!(32 + stub.len() <= 64);
         assert_eq!(rewrite_stub(at, at + (1 << 33), at + 32, 0), None, "out of reach");
+    }
+
+    #[test]
+    fn the_echo_hands_the_pad_frames_on_oldest_first_and_drops_the_oldest_when_full() {
+        let mut echo = Echo::new();
+        assert_eq!(echo.pop(), None);
+        let frame = |n: f32| ([n; FRAME], [-n; FRAME]);
+        for n in 1..=5 {
+            let (left, right) = frame(n as f32);
+            echo.push(&left, &right);
+        }
+        let first = echo.pop().expect("four kept");
+        let ends = (first[0], first[FRAME - 1], first[FRAME], first[2 * FRAME - 1]);
+        assert_eq!(ends, (2.0, 2.0, -2.0, -2.0), "the first dropped; left, then right");
+        for n in 3..=5 {
+            assert_eq!(echo.pop().map(|f| f[0]), Some(n as f32));
+        }
+        assert_eq!(echo.pop(), None);
+        let (left, right) = frame(7.0);
+        echo.push(&left, &right);
+        echo.clear();
+        assert_eq!(echo.pop(), None, "cleared");
     }
 
     #[test]

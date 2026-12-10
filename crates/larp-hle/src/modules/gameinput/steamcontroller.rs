@@ -158,15 +158,25 @@ pub(super) enum RumbleSource {
 /// (route 6: the phone's ring, its apps' sounds).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PhoneMode {
-    /// The controller plays them instead of the speakers, as a DualSense's speaker
-    /// does, as tones in its haptics (`tones::PhoneVoice`); when it cannot,
-    /// as [`Self::Buzz`].
-    Tones,
-    /// They stay on the speakers, and the grips buzz while one plays as long as a
-    /// ring does ([`PhoneBuzz`]).
+    /// The controller plays them as tones in its haptics
+    /// (`tones::PhoneVoice`), and they stay on the speakers too (test D11:
+    /// the owner wants both); when the controller cannot, as [`Self::Buzz`].
+    Both,
+    /// The controller alone plays them, as tones, as a DualSense's speaker
+    /// does on the PS5; when it cannot, as [`Self::Buzz`].
+    Controller,
+    /// They stay on the speakers, and the grips buzz while one plays as long
+    /// as a ring does ([`PhoneBuzz`]).
     Buzz,
     /// They stay on the speakers.
     Off,
+}
+
+impl PhoneMode {
+    /// Whether the controller plays the phone's sounds as tones.
+    pub(super) fn tones(self) -> bool {
+        matches!(self, Self::Both | Self::Controller)
+    }
 }
 
 /// What the title's haptic sounds and the grips did, for `play.log`: whether
@@ -397,6 +407,9 @@ pub(super) struct Config {
     /// car's rumble on the road is softer while a hit on top keeps all it
     /// adds.
     pub rumble_steady: f32,
+    /// The title's rumble in a vehicle, times its usual (0 to 2), before the
+    /// rest: test D11 found driving on the road still a little too strong.
+    pub vehicle_rumble: f32,
     /// The title's trigger effects (the PS5 build's adaptive triggers) and
     /// its trigger motor levels in the grips, times their usual (0 to 2; 0
     /// off): a click where an effect's resistance begins or gives way, its
@@ -558,16 +571,17 @@ impl Default for Config {
             trackpad_aim_sensitivity: 0.4,
             trackpad_deadzone: 0.01,
             invert_y: false,
-            rumble_strength: 0.8,
+            rumble_strength: 0.7,
             rumble_mix: 1.0,
             rumble_balance: -0.1,
             rumble_source: RumbleSource::Both,
             haptics_strength: 1.0,
             haptics_width: 2.0,
             rumble_steady: 0.7,
+            vehicle_rumble: 0.9,
             trigger_feel: 1.0,
             trigger_hold: 0.05,
-            phone: PhoneMode::Tones,
+            phone: PhoneMode::Both,
             phone_volume: 1.0,
             reader: Reader::Larp,
         }
@@ -640,12 +654,14 @@ impl Config {
         take("steam_haptics_strength", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_strength));
         take("steam_haptics_width", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_width));
         take("steam_rumble_steady", &mut |v| number(v, 0.0..=1.0, &mut config.rumble_steady));
+        take("steam_vehicle_rumble", &mut |v| number(v, 0.0..=2.0, &mut config.vehicle_rumble));
         take("steam_trigger_feel", &mut |v| number(v, 0.0..=2.0, &mut config.trigger_feel));
         take("steam_trigger_hold", &mut |v| number(v, 0.0..=0.15, &mut config.trigger_hold));
         take("steam_phone_volume", &mut |v| number(v, 0.0..=2.0, &mut config.phone_volume));
         take("steam_phone", &mut |v| {
             config.phone = match v.trim().to_ascii_lowercase().as_str() {
-                "tones" | "tone" | "speaker" | "controller" => PhoneMode::Tones,
+                "both" | "tones" | "tone" => PhoneMode::Both,
+                "controller" | "tones_only" | "controller_only" => PhoneMode::Controller,
                 "buzz" | "vibrate" | "rumble" => PhoneMode::Buzz,
                 "off" | "none" | "0" | "tv" => PhoneMode::Off,
                 _ => return false,
@@ -748,6 +764,17 @@ impl Config {
         };
         let speed = |speed: f32| speed.round().clamp(0.0, full) as u16;
         self.balance((speed(rumble_left.max(sound_left)), speed(rumble_right.max(sound_right))))
+    }
+
+    /// The title's motor speeds as the grips take them: in a vehicle
+    /// (`driving`), times `vehicle_rumble`.
+    pub(super) fn vehicle(&self, (low, high): (u16, u16), driving: bool) -> (u16, u16) {
+        if !driving {
+            return (low, high);
+        }
+        let times = self.vehicle_rumble.clamp(0.0, 2.0);
+        let speed = |s: u16| (f32::from(s) * times).round().clamp(0.0, f32::from(u16::MAX)) as u16;
+        (speed(low), speed(high))
     }
 
     /// The title's rumble alone in the grips ([`Self::rumble`]), balanced.
@@ -1269,11 +1296,15 @@ mod tests {
         assert_eq!(config.rumble_source, RumbleSource::Both);
         assert_eq!(config.rumble_balance, -0.1, "the left grip a little stronger");
         assert_eq!(config.rumble_steady, 0.7, "a steady rumble eased");
+        assert_eq!(config.rumble_strength, 0.7, "test D11: a little less");
+        assert_eq!(config.vehicle_rumble, 0.9, "and in a vehicle less still");
+        assert_eq!(config.vehicle((10_000, 60_000), false), (10_000, 60_000));
+        assert_eq!(config.vehicle((10_000, 60_000), true), (9_000, 54_000));
         assert_eq!((config.trigger_feel, config.trigger_hold), (1.0, 0.05));
         assert_eq!(
             (config.phone, config.phone_volume),
-            (PhoneMode::Tones, 1.0),
-            "the controller plays the phone's sounds"
+            (PhoneMode::Both, 1.0),
+            "the controller plays the phone's sounds, and the speakers too"
         );
         assert!(config.wants_triggers());
         assert!(config.turns_camera());
@@ -1302,6 +1333,7 @@ mod tests {
             ("steam_haptics_strength", "1.5"),
             ("steam_haptics_width", "3"),
             ("steam_rumble_steady", "0.5"),
+            ("steam_vehicle_rumble", "1.2"),
             ("steam_trigger_feel", "0.5"),
             ("steam_trigger_hold", "0.2"),
             ("steam_phone_volume", "1.5"),
@@ -1327,6 +1359,7 @@ mod tests {
         assert_eq!(config.haptics_strength, 1.5);
         assert_eq!(config.haptics_width, 3.0);
         assert_eq!(config.rumble_steady, 0.5);
+        assert_eq!(config.vehicle_rumble, 1.2);
         assert_eq!(config.trigger_feel, 0.5);
         assert_eq!(config.trigger_hold, 0.05, "out of range keeps the default");
         assert_eq!((config.phone, config.phone_volume), (PhoneMode::Buzz, 1.5));
@@ -1342,10 +1375,14 @@ mod tests {
         let (off, _) = Config::from_ini(&ini(&[("steam_gyro", "off"), ("steam_right_pad", "click")]));
         assert!(!off.turns_camera());
         let (phone, refused) = Config::from_ini(&ini(&[("steam_phone", "loud"), ("steam_phone_volume", "3")]));
-        assert_eq!((phone.phone, phone.phone_volume), (PhoneMode::Tones, 1.0), "unread: the defaults");
+        assert_eq!((phone.phone, phone.phone_volume), (PhoneMode::Both, 1.0), "unread: the defaults");
         assert_eq!(refused.len(), 2);
         let (tv, _) = Config::from_ini(&ini(&[("steam_phone", "off")]));
         assert_eq!(tv.phone, PhoneMode::Off);
+        assert!(!tv.phone.tones() && !PhoneMode::Buzz.tones());
+        let (alone, _) = Config::from_ini(&ini(&[("steam_phone", "Controller")]));
+        assert_eq!(alone.phone, PhoneMode::Controller);
+        assert!(alone.phone.tones() && PhoneMode::Both.tones());
     }
 
     #[test]
@@ -1540,7 +1577,7 @@ mod tests {
     #[test]
     fn the_rumble_is_spread_over_both_grips_and_softened() {
         const FULL: u16 = u16::MAX;
-        let config = Config::default();
+        let config = Config { rumble_strength: 0.8, ..Config::default() };
         // The light motor alone (most of the title's rumble): the same in
         // both grips, softer than the title sends it (left and right come
         // from the haptic sounds, not the title's two motors).

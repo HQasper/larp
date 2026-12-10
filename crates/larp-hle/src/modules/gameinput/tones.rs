@@ -19,8 +19,19 @@
 //!
 //! The phone's sounds (the `Pad` group, see `haptics`) are played as these
 //! tones ([`PhoneVoice`]): cut into 40 ms pieces, each a tone at the pitch
-//! of its loudest partial and at its level. `LARP_PHONE_RECORD` (a `.wav`
-//! path) writes the sounds and the tones made of them down ([`Recorder`]).
+//! of the note playing (moved by octaves into 500 to 1000 Hz) and at the
+//! piece's level, sent every 40 ms and lasting 80 ms, each replacing the
+//! last. `LARP_PHONE_RECORD` (a
+//! `.wav` path) writes the sounds and the tones made of them down
+//! ([`Recorder`]).
+//!
+//! Test D11 (the owner, with a script writing these reports, the game
+//! closed): one 440 Hz tone of 1 s, then the same second as 25 tones of
+//! 40 ms each sent as the last ended ("a little rough / fluttering"), then
+//! as 25 tones of 80 ms sent every 40 ms ("as good as" the one tone); four
+//! notes as 40 ms tones were rougher than as one tone each. A tone sent
+//! while one plays seems to take its place: overlapping tones join without
+//! a gap, back-to-back ones leave one whenever a report comes late.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -57,16 +68,48 @@ pub(super) fn lfo_tone(
     report
 }
 
-/// A piece of the phone's sound, played as one tone: its length (ms).
+/// A piece of the phone's sound: its length (ms), one tone each.
 pub(super) const VOICE_MS: u16 = 40;
-/// The tones' pitches (Hz): a piece's pitch outside is moved by octaves
-/// into them (test D9: 180 Hz was felt more than heard, 440 to 1600 Hz
-/// heard).
-const VOICE_LOW: f32 = 100.0;
-const VOICE_HIGH: f32 = 2000.0;
-/// Where a piece's pitch is looked for (Hz), before it is moved by octaves.
+/// How long each tone is asked to last (ms): two pieces, so the next one,
+/// sent a piece later, takes its place before it ends (test D11).
+pub(super) const VOICE_HOLD_MS: u16 = 80;
+/// The tones play every note in one octave, from this pitch (Hz) to twice
+/// it: a note is moved by octaves into it. The ring's tune and bass are
+/// about 260 to 530 Hz (the first recording), which test D9 found more felt
+/// than heard below 440 Hz; and a note's octave is the least sure thing
+/// found (its own partials an octave or two up are often louder), while
+/// the note itself (C, E, F, G) is what makes the tune. In one octave a
+/// slip of an octave is no jump at all.
+const VOICE_OCTAVE: f32 = 500.0;
+/// Where partials are looked for (Hz).
 const SEARCH_LOW: f32 = 60.0;
 const SEARCH_HIGH: f32 = 8000.0;
+/// The partials a note is found from: the loudest [`PARTIALS`], down to
+/// [`PARTIAL_RANGE`] (a share of the loudest's level, -40 dB).
+const PARTIALS: usize = 24;
+const PARTIAL_RANGE: f32 = 0.01;
+/// A note's strength: its partial and those at 2 to [`HARMONICS`] times its
+/// pitch, each within [`HARMONIC_TOLERANCE`] of it, added. So a note whose
+/// fourth harmonic is louder than itself (the ring's notes as they are
+/// struck) is still found at its own pitch, and a chord's root takes the
+/// partials of the notes an octave or a fifth above it.
+const HARMONICS: usize = 8;
+const HARMONIC_TOLERANCE: f32 = 0.025;
+/// A note struck: at least [`ONSET_RISE`] times as strong as in the piece
+/// before, and at least [`ONSET_SHARE`] of the strongest note's strength.
+/// The tune is what is struck; a chord or bass under it holds.
+const ONSET_RISE: f32 = 2.0;
+const ONSET_SHARE: f32 = 0.4;
+/// The note playing goes on while it is at least this share of the
+/// strongest note's strength and nothing new is struck.
+const NOTE_KEEP: f32 = 0.25;
+/// Two pitches this close (a ratio) are the same note from piece to piece.
+const SAME_NOTE: f32 = 0.03;
+/// Pitches an octave or two from the note playing, which a note's own
+/// partials and a chord's root and octave give from piece to piece, keep
+/// the note playing while it lasts (the octave up is the same note to the
+/// ear), as the first recording showed single pieces jumping there.
+const OCTAVES: [f32; 4] = [0.25, 0.5, 2.0, 4.0];
 /// The tones' level. A piece at [`VOICE_FULL_DBFS`] or louder (as strong
 /// as a tone peaking there) plays at 0 dB, test D9's tones' level and the
 /// loudest the tones are played at; below that, each 2 dB quieter plays
@@ -77,19 +120,16 @@ const SEARCH_HIGH: f32 = 8000.0;
 const VOICE_FULL_DBFS: f32 = -24.0;
 const VOICE_SLOPE: f32 = 0.5;
 const VOICE_FLOOR_DBFS: f32 = -60.0;
-/// Partials at least this share of the loudest one's level may be taken
-/// for the pitch instead of it: the one nearest the last piece's pitch,
-/// within [`VOICE_KEEP`] of it, so a sound whose two loudest partials are
-/// close does not jump between them from piece to piece.
-const VOICE_NEAR: f32 = 0.7;
-const VOICE_KEEP: f32 = 1.06;
 /// Pieces in hand before the first is played (one plays while the next
 /// waits, so audio that arrives unevenly still plays evenly), and the most
 /// kept (older ones are dropped: the tones lag the sound by at most this).
 const VOICE_LEAD: usize = 2;
 const VOICE_BEHIND: usize = 4;
-/// The spectrum's length: a piece, padded.
-const SPECTRUM: usize = 2048;
+/// The spectrum's length: 85 ms around the piece's middle (its neighbours'
+/// halves too), so partials 12 Hz apart are told apart (the ring's notes
+/// near 260 Hz are 15 Hz apart). A piece is worked out once the next one
+/// is in, 40 ms later.
+const SPECTRUM: usize = 4096;
 
 /// A tone for one piece of the phone's sound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,18 +139,23 @@ pub(super) struct VoiceTone {
 }
 
 /// What a piece was found to be: its level (dBFS, as a sine as strong),
-/// the partial taken for its pitch (Hz, before it is moved by octaves),
-/// and its tone (none: too quiet).
+/// the note playing (Hz, as found), and its tone (none: too quiet).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Piece {
     dbfs: f32,
-    partial: Option<f32>,
+    note: Option<f32>,
     tone: Option<VoiceTone>,
 }
 
 /// The phone's sound as tones: the `Pad` group's samples cut into
-/// [`VOICE_MS`] pieces, each played as one tone at the pitch of its loudest
-/// partial and at its level, one after another at the pace they came.
+/// [`VOICE_MS`] pieces, each played as one tone at the pitch of the note
+/// playing (in one octave, [`VOICE_OCTAVE`]) and at its level, one after
+/// another at the pace they came. The note is the one last struck, while it lasts, else the
+/// strongest ([`ONSET_RISE`], [`NOTE_KEEP`]); a note's strength is its
+/// harmonics' ([`HARMONICS`]). The first recording of the phone (test D11)
+/// showed why: the ring is a tune over a bass and chords, each note struck
+/// with its fourth harmonic louder than itself, and the loudest partial of
+/// each piece jumped between the bass, the chord and those harmonics.
 pub(super) struct PhoneVoice {
     rate: f32,
     /// Samples per piece, and the piece being filled.
@@ -120,9 +165,15 @@ pub(super) struct PhoneVoice {
     ready: VecDeque<Option<VoiceTone>>,
     /// Seconds until the next piece is due; none while idle.
     due: Option<f32>,
-    /// The last piece's pitch, before it was moved by octaves.
-    last_hz: Option<f32>,
-    /// A Hann window for a piece, the FFT's twiddles, and its buffers.
+    /// The note playing, the note that took the strongest's place in the
+    /// last piece without being struck (it plays once it does again), and
+    /// the last piece's notes and their strengths.
+    note: Option<f32>,
+    pending: Option<f32>,
+    notes: Vec<(f32, f32)>,
+    /// The last three pieces' samples (the middle one is worked out), a
+    /// Hann window [`SPECTRUM`] long, the FFT's twiddles, and its buffers.
+    recent: Vec<f32>,
     window: Vec<f32>,
     twiddles: Vec<(f32, f32)>,
     re: Vec<f32>,
@@ -135,9 +186,9 @@ impl PhoneVoice {
     /// For samples at `rate` a second.
     pub(super) fn new(rate: u32) -> Self {
         let length = (rate as usize * usize::from(VOICE_MS) / 1000).clamp(64, SPECTRUM);
-        let window = (0..length)
+        let window = (0..SPECTRUM)
             .map(|i| {
-                let phase = std::f64::consts::TAU * i as f64 / (length - 1) as f64;
+                let phase = std::f64::consts::TAU * i as f64 / (SPECTRUM - 1) as f64;
                 (0.5 - 0.5 * phase.cos()) as f32
             })
             .collect();
@@ -153,7 +204,10 @@ impl PhoneVoice {
             piece: Vec::with_capacity(length),
             ready: VecDeque::new(),
             due: None,
-            last_hz: None,
+            note: None,
+            pending: None,
+            notes: Vec::new(),
+            recent: vec![0.0; 3 * length],
             window,
             twiddles,
             re: vec![0.0; SPECTRUM],
@@ -167,16 +221,19 @@ impl PhoneVoice {
         self.recorder = Some(recorder);
     }
 
-    /// Takes the next `samples`; each piece they complete is worked out at
-    /// `volume` (times the level: 1 as it is).
+    /// Takes the next `samples`; each piece they complete lets the one
+    /// before be worked out, at `volume` (times the level: 1 as it is).
     pub(super) fn push(&mut self, samples: &[f32], volume: f32) {
         for &sample in samples {
             self.piece.push(if sample.is_finite() { sample } else { 0.0 });
             if self.piece.len() == self.length {
+                let length = self.length;
+                self.recent.copy_within(length.., 0);
+                self.recent[2 * length..].copy_from_slice(&self.piece);
                 let piece = self.analyse(volume);
                 if let Some(recorder) = &mut self.recorder
                     && piece.dbfs >= RECORD_QUIETEST
-                    && !recorder.write(&self.piece, &piece)
+                    && !recorder.write(&self.recent[length..2 * length], &piece)
                 {
                     self.recorder = None;
                 }
@@ -222,72 +279,134 @@ impl PhoneVoice {
         tone
     }
 
-    /// The piece just filled, worked out at `volume`.
+    /// The middle one of the last three pieces, worked out at `volume`.
     fn analyse(&mut self, volume: f32) -> Piece {
-        let count = self.piece.len() as f32;
-        let mean = self.piece.iter().sum::<f32>() / count;
-        let power = self.piece.iter().map(|s| (s - mean) * (s - mean)).sum::<f32>() / count;
+        let piece = &self.recent[self.length..2 * self.length];
+        let count = piece.len() as f32;
+        let mean = piece.iter().sum::<f32>() / count;
+        let power = piece.iter().map(|s| (s - mean) * (s - mean)).sum::<f32>() / count;
         // The peak of a sine as strong.
         let dbfs = 20.0 * (2.0 * power).sqrt().log10();
-        let quiet = Piece { dbfs, partial: None, tone: None };
+        let quiet = Piece { dbfs, note: None, tone: None };
         if dbfs.is_nan() || dbfs < VOICE_FLOOR_DBFS || volume.is_nan() || volume <= 0.0 {
-            self.last_hz = None;
+            self.note = None;
+            self.pending = None;
+            self.notes.clear();
             return quiet;
         }
         let gain = ((dbfs - VOICE_FULL_DBFS) * VOICE_SLOPE + 20.0 * volume.log10()).min(0.0);
-        for (at, (re, im)) in self.re.iter_mut().zip(self.im.iter_mut()).enumerate() {
-            *re = self.piece.get(at).map_or(0.0, |s| (s - mean) * self.window[at]);
-            *im = 0.0;
+        let partials = self.partials();
+        let notes: Vec<(f32, f32)> =
+            partials.iter().map(|&(hz, _)| (hz, strength(hz, &partials))).collect();
+        let Some(&strongest) = notes.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
+            self.note = None;
+            self.pending = None;
+            self.notes.clear();
+            return quiet;
+        };
+        let same = |a: f32, b: f32| (a / b - 1.0).abs() <= SAME_NOTE;
+        let before = |hz: f32| {
+            self.notes.iter().filter(|&&(at, _)| same(at, hz)).map(|&(_, s)| s).fold(0.0, f32::max)
+        };
+        let struck = notes
+            .iter()
+            .filter(|&&(hz, s)| s >= ONSET_SHARE * strongest.1 && s >= ONSET_RISE * before(hz))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let held = self
+            .note
+            .and_then(|playing| {
+                notes.iter().filter(|&&(hz, _)| same(hz, playing)).max_by(|a, b| a.1.total_cmp(&b.1))
+            })
+            .filter(|&&(_, s)| s >= NOTE_KEEP * strongest.1)
+            .map(|&(hz, _)| hz);
+        let octave = |hz: f32, of: f32| OCTAVES.iter().any(|&times| same(hz, of * times));
+        let (note, pending) = match (struck, held) {
+            // Struck an octave or two off the note playing: the same note.
+            (Some(&(hz, _)), Some(playing)) if octave(hz, playing) => (playing, None),
+            (Some(&(hz, _)), _) => (hz, None),
+            (None, Some(playing)) => (playing, None),
+            // The note playing has faded: the strongest takes its place
+            // once it is the strongest twice running.
+            (None, None) => match self.note {
+                Some(last) if !self.pending.is_some_and(|p| same(p, strongest.0)) => {
+                    (last, Some(strongest.0))
+                }
+                _ => (strongest.0, None),
+            },
+        };
+        self.note = Some(note);
+        self.pending = pending;
+        self.notes = notes;
+        let mut played = note;
+        while played >= 2.0 * VOICE_OCTAVE {
+            played /= 2.0;
+        }
+        while played < VOICE_OCTAVE {
+            played *= 2.0;
+        }
+        Piece {
+            dbfs,
+            note: Some(note),
+            tone: Some(VoiceTone { hz: played.round() as u16, gain_db: gain.round() as i8 }),
+        }
+    }
+
+    /// The partials of the [`SPECTRUM`] samples around the middle piece's
+    /// middle (Hz, level): the loudest [`PARTIALS`] down to
+    /// [`PARTIAL_RANGE`] of the loudest.
+    fn partials(&mut self) -> Vec<(f32, f32)> {
+        // Where the window starts in `recent`: before it, zeros (a piece
+        // shorter than half the window).
+        let first = (self.length + self.length / 2) as isize - (SPECTRUM / 2) as isize;
+        let sample = |at: usize| {
+            usize::try_from(first + at as isize).ok().and_then(|i| self.recent.get(i)).copied().unwrap_or(0.0)
+        };
+        let mean = (0..SPECTRUM).map(sample).sum::<f32>() / SPECTRUM as f32;
+        for at in 0..SPECTRUM {
+            self.re[at] = (sample(at) - mean) * self.window[at];
+            self.im[at] = 0.0;
         }
         fft(&mut self.re, &mut self.im, &self.twiddles);
         let bin_hz = self.rate / SPECTRUM as f32;
         let low = ((SEARCH_LOW / bin_hz).ceil() as usize).max(2);
         let high = ((SEARCH_HIGH / bin_hz) as usize).min(SPECTRUM / 2 - 2);
         let level_at = |bin: usize| self.re[bin].hypot(self.im[bin]);
-        let peaks: Vec<(usize, f32)> = (low..=high)
+        let mut peaks: Vec<(usize, f32)> = (low..=high)
             .map(|bin| (bin, level_at(bin)))
             .filter(|&(bin, level)| level > 0.0 && level >= level_at(bin - 1) && level > level_at(bin + 1))
             .collect();
-        let loudest = peaks.iter().map(|&(_, level)| level).fold(0.0, f32::max);
-        let hz_at = |bin: usize| {
-            // The peak between bins, from a parabola through the three
-            // bins' log levels.
-            let [a, b, c] = [bin - 1, bin, bin + 1].map(|at| (level_at(at) + 1e-12).ln());
-            let bend = a - 2.0 * b + c;
-            let shift = if bend < 0.0 { (0.5 * (a - c) / bend).clamp(-0.5, 0.5) } else { 0.0 };
-            (bin as f32 + shift) * bin_hz
-        };
-        let loudest_hz =
-            peaks.iter().find(|&&(_, level)| level == loudest).map(|&(bin, _)| hz_at(bin));
-        let Some(mut hz) = loudest_hz else {
-            return quiet;
-        };
-        if let Some(last) = self.last_hz {
-            let near = peaks
-                .iter()
-                .filter(|&&(_, level)| level >= VOICE_NEAR * loudest)
-                .map(|&(bin, _)| hz_at(bin))
-                .min_by(|a, b| (a / last).ln().abs().total_cmp(&(b / last).ln().abs()));
-            if let Some(near) = near
-                && (near / last).max(last / near) <= VOICE_KEEP
-            {
-                hz = near;
-            }
-        }
-        self.last_hz = Some(hz);
-        let mut played = hz;
-        while played > VOICE_HIGH {
-            played /= 2.0;
-        }
-        while played < VOICE_LOW {
-            played *= 2.0;
-        }
-        Piece {
-            dbfs,
-            partial: Some(hz),
-            tone: Some(VoiceTone { hz: played.round() as u16, gain_db: gain.round() as i8 }),
-        }
+        peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let loudest = peaks.first().map_or(0.0, |&(_, level)| level);
+        peaks.truncate(PARTIALS);
+        peaks
+            .into_iter()
+            .filter(|&(_, level)| level >= PARTIAL_RANGE * loudest)
+            .map(|(bin, level)| {
+                // The peak between bins, from a parabola through the three
+                // bins' log levels.
+                let [a, b, c] = [bin - 1, bin, bin + 1].map(|at| (level_at(at) + 1e-12).ln());
+                let bend = a - 2.0 * b + c;
+                let shift = if bend < 0.0 { (0.5 * (a - c) / bend).clamp(-0.5, 0.5) } else { 0.0 };
+                ((bin as f32 + shift) * bin_hz, level)
+            })
+            .collect()
     }
+}
+
+/// A note at `hz`'s strength among `partials` (Hz, level): its own partial
+/// and those at 2 to [`HARMONICS`] times its pitch, the loudest within
+/// [`HARMONIC_TOLERANCE`] of each, added.
+fn strength(hz: f32, partials: &[(f32, f32)]) -> f32 {
+    (1..=HARMONICS)
+        .map(|k| {
+            let at = hz * k as f32;
+            partials
+                .iter()
+                .filter(|&&(partial, _)| (partial / at - 1.0).abs() <= HARMONIC_TOLERANCE)
+                .map(|&(_, level)| level)
+                .fold(0.0, f32::max)
+        })
+        .sum()
 }
 
 /// Pieces quieter than this (dBFS) are not written down: silence between
@@ -299,8 +418,8 @@ const RECORD_PIECES: u32 = 4500;
 /// The phone's sound and the tones made of it, written down to work the
 /// tones out from: each piece that is not silent goes to a WAV file (one
 /// channel, 16 bits), and a line for it to a CSV file beside it (the piece,
-/// seconds since the recording began, its level, the partial taken for its
-/// pitch, the tone's pitch and gain), at most [`RECORD_PIECES`].
+/// seconds since the recording began, its level, the note found, the
+/// tone's pitch and gain), at most [`RECORD_PIECES`].
 pub(super) struct Recorder {
     wav: File,
     csv: File,
@@ -318,7 +437,7 @@ impl Recorder {
         let mut file = File::create(wav)?;
         file.write_all(&wav_header(rate, 0))?;
         let mut csv = File::create(wav.with_extension("csv"))?;
-        csv.write_all(b"piece,seconds,level_dbfs,partial_hz,tone_hz,gain_db\r\n")?;
+        csv.write_all(b"piece,seconds,level_dbfs,note_hz,tone_hz,gain_db\r\n")?;
         Ok(Recorder { wav: file, csv, rate, pieces: 0, data: 0, began: Instant::now() })
     }
 
@@ -346,7 +465,7 @@ impl Recorder {
                 self.pieces,
                 self.began.elapsed().as_secs_f32(),
                 piece.dbfs,
-                number(piece.partial),
+                number(piece.note),
                 piece.tone.map(|t| t.hz.to_string()).unwrap_or_default(),
                 piece.tone.map(|t| t.gain_db.to_string()).unwrap_or_default(),
             )
@@ -595,14 +714,37 @@ mod tests {
         10f32.powf(dbfs / 20.0)
     }
 
-    /// The tone `voice` works out for one piece of `parts` at `volume`.
-    fn piece(voice: &mut PhoneVoice, parts: &[(f32, f32)], volume: f32) -> Option<VoiceTone> {
-        voice.push(&sines(parts, PIECE), volume);
-        voice.ready.pop_back().expect("a piece")
+    /// `samples` of the sum of sines (Hz, peak) from sample `from` on.
+    fn sines_from(parts: &[(f32, f32)], from: usize, samples: usize) -> Vec<f32> {
+        (from..from + samples)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                parts.iter().map(|&(hz, peak)| peak * (std::f32::consts::TAU * hz * t).sin()).sum()
+            })
+            .collect()
+    }
+
+    /// The tones `voice` makes of `samples`, a piece each (in order).
+    fn tones_of(voice: &mut PhoneVoice, samples: &[f32], volume: f32) -> Vec<Option<VoiceTone>> {
+        voice.ready.clear();
+        voice.push(samples, volume);
+        voice.ready.drain(..).collect()
+    }
+
+    /// The tone a fresh voice plays for a steady sound of `parts` at
+    /// `volume`, once the sound fills the window.
+    fn piece(parts: &[(f32, f32)], volume: f32) -> Option<VoiceTone> {
+        let mut voice = PhoneVoice::new(RATE);
+        *tones_of(&mut voice, &sines(parts, 3 * PIECE), volume).last().expect("three pieces")
     }
 
     fn near(tone: Option<VoiceTone>, hz: u16, by: u16) -> bool {
         tone.is_some_and(|tone| tone.hz.abs_diff(hz) <= by)
+    }
+
+    /// A tone of `hz` at 0 dB, put straight among the pieces cut.
+    fn ready(hz: u16) -> Option<VoiceTone> {
+        Some(VoiceTone { hz, gain_db: 0 })
     }
 
     #[test]
@@ -629,96 +771,130 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_tone_takes_its_piece_s_pitch_and_level() {
-        let mut voice = PhoneVoice::new(RATE);
+    fn a_phone_tone_plays_its_note_in_one_octave_at_its_level() {
+        let voice = PhoneVoice::new(RATE);
         assert_eq!(voice.length, PIECE, "40 ms at 48 kHz");
-        let tone = piece(&mut voice, &[(440.0, peak(-24.0))], 1.0);
-        assert!(near(tone, 440, 2), "{tone:?}");
+        let tone = piece(&[(440.0, peak(-24.0))], 1.0);
+        assert!(near(tone, 880, 3), "A4 an octave up, in 500 to 1000 Hz: {tone:?}");
         assert_eq!(tone.map(|t| t.gain_db), Some(0), "-24 dBFS plays at 0 dB");
-        let tone = piece(&mut voice, &[(440.0, peak(-36.0))], 1.0);
+        let tone = piece(&[(440.0, peak(-36.0))], 1.0);
         assert_eq!(tone.map(|t| t.gain_db), Some(-6), "12 dB quieter plays 6 dB quieter");
-        let tone = piece(&mut voice, &[(440.0, peak(-36.0))], 2.0);
+        let tone = piece(&[(440.0, peak(-36.0))], 2.0);
         assert_eq!(tone.map(|t| t.gain_db), Some(0), "the volume: 6 dB louder");
-        let tone = piece(&mut voice, &[(440.0, peak(-36.0))], 0.5);
+        let tone = piece(&[(440.0, peak(-36.0))], 0.5);
         assert_eq!(tone.map(|t| t.gain_db), Some(-12), "the volume: 6 dB quieter");
-        let tone = piece(&mut voice, &[(440.0, 0.5)], 2.0);
+        let tone = piece(&[(440.0, 0.5)], 2.0);
         assert_eq!(tone.map(|t| t.gain_db), Some(0), "never past 0 dB");
-        assert!(near(piece(&mut voice, &[(1234.0, 0.5)], 1.0), 1234, 3));
-        assert!(near(piece(&mut voice, &[(180.0, 0.5)], 1.0), 180, 3));
+        assert!(near(piece(&[(180.0, 0.5)], 1.0), 720, 4), "two octaves up");
+        assert!(near(piece(&[(1482.0, 0.5)], 1.0), 741, 3), "a beep, an octave down");
     }
 
     #[test]
-    fn a_pitch_out_of_reach_is_moved_by_octaves() {
-        let mut voice = PhoneVoice::new(RATE);
-        assert!(near(piece(&mut voice, &[(3000.0, 0.5)], 1.0), 1500, 3), "a high beep, an octave down");
-        let mut voice = PhoneVoice::new(RATE);
-        assert!(near(piece(&mut voice, &[(70.0, 0.5)], 1.0), 140, 3), "a hum, an octave up");
+    fn every_pitch_is_moved_by_octaves_into_one() {
+        assert!(near(piece(&[(3000.0, 0.5)], 1.0), 750, 3), "a high beep, two octaves down");
+        assert!(near(piece(&[(70.0, 0.5)], 1.0), 560, 3), "a hum, three octaves up");
+        assert!(near(piece(&[(999.0, 0.5)], 1.0), 999, 3), "the top of the octave stays");
+        assert!(near(piece(&[(1001.0, 0.5)], 1.0), 501, 3), "just past it: an octave down");
     }
 
     #[test]
-    fn the_loudest_partial_gives_the_pitch_and_a_close_second_keeps_the_last() {
+    fn a_note_is_found_at_its_own_pitch_though_its_harmonic_is_louder() {
+        // The ring's notes as they are struck: the fourth harmonic louder.
+        let tone = piece(&[(352.0, 0.3), (1408.0, 0.5)], 1.0);
+        assert!(near(tone, 704, 4), "F4, not its harmonic: {tone:?}");
+        // A chord's root takes its octave and fifth.
+        let tone = piece(&[(262.0, 0.3), (524.0, 0.25), (786.0, 0.2)], 1.0);
+        assert!(near(tone, 524, 4), "C4: {tone:?}");
+    }
+
+    #[test]
+    fn a_struck_note_plays_while_it_lasts_over_a_held_bass() {
+        let bass = [(262.0, 0.3), (524.0, 0.15)];
+        let both = [(262.0, 0.3), (524.0, 0.15), (392.0, 0.25), (784.0, 0.12)];
         let mut voice = PhoneVoice::new(RATE);
-        assert!(near(piece(&mut voice, &[(1000.0, 0.2), (1200.0, 0.4)], 1.0), 1200, 3));
-        let mut voice = PhoneVoice::new(RATE);
-        assert!(near(piece(&mut voice, &[(1000.0, 0.4), (1200.0, 0.2)], 1.0), 1000, 3));
-        let tone = piece(&mut voice, &[(1000.0, 0.35), (1200.0, 0.4)], 1.0);
-        assert!(near(tone, 1000, 3), "the 1000 Hz partial is close to the loudest: kept, {tone:?}");
-        let tone = piece(&mut voice, &[(1000.0, 0.1), (1200.0, 0.4)], 1.0);
-        assert!(near(tone, 1200, 3), "far quieter now: the loudest, {tone:?}");
+        let first = tones_of(&mut voice, &sines_from(&bass, 0, 4 * PIECE), 1.0);
+        assert_eq!(first[0], None, "the piece before the sound");
+        assert!(first[1..].iter().all(|&t| near(t, 524, 4)), "the bass: {first:?}");
+        let struck = tones_of(&mut voice, &sines_from(&both, 4 * PIECE, 4 * PIECE), 1.0);
+        assert!(struck[1..].iter().all(|&t| near(t, 784, 4)), "G4 struck and held: {struck:?}");
+        let gone = tones_of(&mut voice, &sines_from(&bass, 8 * PIECE, 4 * PIECE), 1.0);
+        assert!(near(*gone.last().unwrap(), 524, 4), "the bass again once G4 ends: {gone:?}");
     }
 
     #[test]
     fn a_quiet_piece_plays_nothing() {
-        let mut voice = PhoneVoice::new(RATE);
-        assert_eq!(piece(&mut voice, &[], 1.0), None, "silence");
-        assert_eq!(piece(&mut voice, &[(440.0, peak(-61.0))], 1.0), None, "below -60 dBFS");
-        let tone = piece(&mut voice, &[(440.0, peak(-59.0))], 1.0);
-        assert_eq!(tone.map(|t| t.gain_db), Some(-18), "-60 dBFS and up still play");
-        assert_eq!(piece(&mut voice, &[(440.0, 0.5)], 0.0), None, "volume 0");
+        assert_eq!(piece(&[], 1.0), None, "silence");
+        assert_eq!(piece(&[(440.0, peak(-61.0))], 1.0), None, "below -60 dBFS");
+        let tone = piece(&[(440.0, peak(-58.0))], 1.0);
+        assert_eq!(tone.map(|t| t.gain_db), Some(-17), "-60 dBFS and up still play");
+        assert_eq!(piece(&[(440.0, 0.5)], 0.0), None, "volume 0");
     }
 
     #[test]
     fn the_tones_play_one_a_piece_after_a_lead() {
         let mut voice = PhoneVoice::new(RATE);
-        voice.push(&sines(&[(500.0, 0.5)], PIECE), 1.0);
+        voice.ready.push_back(ready(500));
         assert_eq!(voice.next(0.0), None, "the next piece is not in hand yet");
-        voice.push(&sines(&[(600.0, 0.5)], PIECE), 1.0);
-        assert!(near(voice.next(0.001), 500, 3));
+        voice.ready.push_back(ready(600));
+        assert!(near(voice.next(0.001), 500, 0));
         assert_eq!(voice.next(0.039), None, "not yet due");
-        assert!(near(voice.next(0.0015), 600, 3), "40 ms on");
+        assert!(near(voice.next(0.0015), 600, 0), "40 ms on");
         assert_eq!(voice.next(0.04), None, "ran out");
         assert_eq!(voice.due, None, "idle again");
-        voice.push(&sines(&[(700.0, 0.5)], PIECE), 1.0);
+        voice.ready.push_back(ready(700));
         assert_eq!(voice.next(0.1), None, "waits for the lead again");
     }
 
     #[test]
     fn a_late_call_plays_the_last_piece_due() {
         let mut voice = PhoneVoice::new(RATE);
-        for hz in [500.0, 600.0, 700.0, 800.0] {
-            voice.push(&sines(&[(hz, 0.5)], PIECE), 1.0);
-        }
-        assert!(near(voice.next(0.0), 500, 3));
-        assert!(near(voice.next(0.1), 700, 3), "600 and 700 were due: 700");
-        assert!(near(voice.next(0.02), 800, 3), "on the old pace");
+        voice.ready.extend([ready(500), ready(600), ready(700), ready(800)]);
+        assert!(near(voice.next(0.0), 500, 0));
+        assert!(near(voice.next(0.1), 700, 0), "600 and 700 were due: 700");
+        assert!(near(voice.next(0.02), 800, 0), "on the old pace");
     }
 
     #[test]
     fn a_backlog_keeps_the_latest_pieces_and_quiet_ones_leave_gaps() {
         let mut voice = PhoneVoice::new(RATE);
-        for hz in [300.0, 400.0, 500.0, 600.0, 700.0, 800.0] {
-            voice.push(&sines(&[(hz, 0.5)], PIECE), 1.0);
-        }
-        assert_eq!(voice.ready.len(), VOICE_BEHIND);
-        assert!(near(voice.next(0.0), 500, 3), "the oldest two were dropped");
+        voice.push(&sines(&[(440.0, 0.5)], 6 * PIECE), 1.0);
+        assert_eq!(voice.ready.len(), VOICE_BEHIND, "the oldest dropped");
         let mut voice = PhoneVoice::new(RATE);
-        voice.push(&sines(&[], PIECE), 1.0);
-        voice.push(&sines(&[(500.0, 0.5)], PIECE), 1.0);
-        voice.push(&sines(&[], PIECE), 1.0);
-        voice.push(&sines(&[(600.0, 0.5)], PIECE), 1.0);
-        assert!(near(voice.next(0.0), 500, 3), "a quiet start is passed over");
+        voice.ready.extend([None, ready(500), None, ready(600)]);
+        assert!(near(voice.next(0.0), 500, 0), "a quiet start is passed over");
         assert_eq!(voice.next(0.04), None, "a quiet piece: a gap");
-        assert!(near(voice.next(0.04), 600, 3));
+        assert!(near(voice.next(0.04), 600, 0));
+    }
+
+    /// The notes `PhoneVoice` finds in a WAV file of the phone's sounds (as
+    /// `LARP_PHONE_RECORD` writes them; 48 kHz, one channel, 16 bits), from
+    /// piece `LARP_PHONE_FROM` (default 0) for `LARP_PHONE_PIECES` (default
+    /// 100), one line a piece: to try the note finding on the real sounds.
+    #[test]
+    #[ignore = "needs LARP_PHONE_WAV, a recording of the phone's sounds"]
+    fn print_the_notes_of_a_recording() {
+        let Some(path) = std::env::var_os("LARP_PHONE_WAV") else {
+            return;
+        };
+        let number = |name: &str, default: usize| {
+            std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let (from, pieces) = (number("LARP_PHONE_FROM", 0), number("LARP_PHONE_PIECES", 100));
+        let bytes = std::fs::read(path).expect("the recording");
+        let samples: Vec<f32> = bytes[44..]
+            .chunks_exact(2)
+            .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32767.0)
+            .collect();
+        let end = ((from + pieces + 1) * PIECE).min(samples.len());
+        let mut voice = PhoneVoice::new(RATE);
+        for (at, chunk) in samples[from * PIECE..end].chunks(PIECE).enumerate() {
+            voice.push(chunk, 1.0);
+            let tone = voice.ready.pop_back().flatten();
+            if at > 0 {
+                let piece = from + at - 1;
+                println!("{piece:5}  note {:?}  tone {:?}", voice.note, tone.map(|t| (t.hz, t.gain_db)));
+            }
+        }
     }
 
     #[test]
@@ -741,21 +917,23 @@ mod tests {
         let csv = wav.with_extension("csv");
         let mut voice = PhoneVoice::new(RATE);
         voice.record(Recorder::create(&wav, RATE).expect("a temporary file"));
-        voice.push(&sines(&[(440.0, peak(-24.0))], PIECE), 1.0);
+        voice.push(&sines(&[(440.0, peak(-24.0))], 2 * PIECE), 1.0);
         voice.push(&sines(&[], PIECE), 1.0);
         voice.push(&sines(&[(880.0, peak(-90.0) * 0.5)], PIECE), 1.0);
         voice.push(&sines(&[(660.0, peak(-70.0))], PIECE), 1.0);
+        voice.push(&sines(&[], PIECE), 1.0);
         let bytes = std::fs::read(&wav).expect("the WAV file");
         let lines = std::fs::read_to_string(&csv).expect("the CSV file");
         drop(voice);
         let _ = std::fs::remove_file(&wav);
         let _ = std::fs::remove_file(&csv);
-        assert_eq!(bytes.len(), 44 + 2 * PIECE * 2, "two pieces: the silent ones are left out");
-        assert_eq!(bytes[40..44], (2 * PIECE as u32 * 2).to_le_bytes(), "the size kept right");
+        assert_eq!(bytes.len(), 44 + 3 * PIECE * 2, "three pieces: the silent ones are left out");
+        assert_eq!(bytes[40..44], (3 * PIECE as u32 * 2).to_le_bytes(), "the size kept right");
         let lines: Vec<&str> = lines.lines().collect();
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(lines[1].starts_with("0,") && lines[1].ends_with(",440,0"), "{}", lines[1]);
-        let quiet = lines[2];
-        assert!(quiet.starts_with("1,") && quiet.ends_with(",,"), "too quiet to play: {quiet}");
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[1].starts_with("0,") && lines[1].ends_with(",880,0"), "{}", lines[1]);
+        assert!(lines[2].starts_with("1,") && lines[2].ends_with(",880,0"), "{}", lines[2]);
+        let quiet = lines[3];
+        assert!(quiet.starts_with("2,") && quiet.ends_with(",,"), "too quiet to play: {quiet}");
     }
 }

@@ -1202,16 +1202,18 @@ impl Thread<'_> {
         }
         self.phone_on = true;
         self.phone_read = Instant::now();
-        if config.phone == PhoneMode::Tones {
+        if config.phone.tones() {
+            let speakers = config.phone == PhoneMode::Both;
             match self.open_tones(gamepad) {
-                Ok((port, path)) if haptics::steam_phone(true) => {
+                Ok((port, path)) if haptics::steam_phone(true, speakers) => {
                     tracing::info!(
                         slot,
                         volume = config.phone_volume,
+                        speakers,
                         path = %path,
-                        "host pads: Steam Controller (2026) phone: the controller plays the phone's sounds as tones \
-                         in its haptics, instead of the speakers, as a DualSense's speaker does (route 6) (steam_phone, \
-                         steam_phone_volume)"
+                        "host pads: Steam Controller (2026) phone: the controller plays the phone's sounds (route 6, \
+                         a DualSense's speaker's on the PS5) as tones in its haptics, and with speakers=true they \
+                         stay on the speakers too (steam_phone, steam_phone_volume)"
                     );
                     self.phone_tones = Some(PhoneTones {
                         slot,
@@ -1225,7 +1227,7 @@ impl Thread<'_> {
                     return;
                 }
                 Ok(_) => {
-                    haptics::steam_phone(false);
+                    haptics::steam_phone(false, false);
                     tracing::info!(
                         slot,
                         "host pads: Steam Controller (2026) phone: no tones, the phone's sounds cannot be sent to \
@@ -1273,7 +1275,7 @@ impl Thread<'_> {
         let Some(tone) = tones.voice.next(now.saturating_duration_since(since).as_secs_f32()) else {
             return;
         };
-        if tones.port.tone(tone.gain_db, tone.hz, tones::VOICE_MS) {
+        if tones.port.tone(tone.gain_db, tone.hz, tones::VOICE_HOLD_MS) {
             tones.failed = 0;
             self.haptic_stats.note_tone(tone.gain_db);
             if !tones.played {
@@ -1297,7 +1299,7 @@ impl Thread<'_> {
     /// the grips buzz while it rings instead.
     fn stop_tones(&mut self, why: &str) {
         if let Some(tones) = self.phone_tones.take() {
-            haptics::steam_phone(false);
+            haptics::steam_phone(false, false);
             tracing::info!(
                 slot = tones.slot,
                 "host pads: Steam Controller (2026) phone: no more tones, {why}; the phone's sounds are on the speakers \
@@ -1396,8 +1398,8 @@ impl Thread<'_> {
                             "host pads: the game's triggers reach the Steam Controller (2026)'s grips"
                         );
                     }
-                    let mixed =
-                        self.steam_config.grips(pad.asked, haptic, triggers, buzz, self.haptics_on);
+                    let game = self.steam_config.vehicle(pad.asked, driving);
+                    let mixed = self.steam_config.grips(game, haptic, triggers, buzz, self.haptics_on);
                     let grips = steam.steady.update(mixed, self.steam_config.rumble_steady, felt);
                     if self.haptics_on {
                         self.haptic_stats.note_grips(grips);
