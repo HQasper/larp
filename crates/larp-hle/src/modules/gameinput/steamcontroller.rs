@@ -217,7 +217,8 @@ pub(super) enum PoliceRadio {
 }
 
 impl PoliceRadio {
-    /// Whether the radio plays on the controller now.
+    /// Whether the radio plays on the controller now, in a chase (only then:
+    /// test D17).
     pub(super) fn wants(self, driving: bool) -> bool {
         match self {
             Self::Driving => driving,
@@ -259,9 +260,12 @@ impl Shade {
 /// when the player was wanted, while the minimap was only red and the
 /// police had not seen the player, and every 0.714 s (42 times in 30 s,
 /// window after window) once they had and chased the player, the minimap
-/// red and blue; between chases the light bar pulsed red. A switch within
-/// [`CHASE_SWITCH_S`] of the one before starts a chase; a slower switch,
-/// none for [`CHASE_QUIET_S`], or a colour that is neither ends it.
+/// red and blue; between chases the light bar pulsed red. With the title's
+/// flasher read where it runs (`police`), a chase is what it says
+/// ([`PoliceLights::follow`]); on another build, from the pace
+/// ([`PoliceLights::update`]): a switch [`CHASE_MIN_S`] to [`CHASE_SWITCH_S`]
+/// after the one before starts a chase; a slower or quicker switch, none for
+/// [`CHASE_QUIET_S`], or a colour that is neither ends it.
 #[derive(Debug, Default)]
 pub(super) struct PoliceLights {
     shade: Option<Shade>,
@@ -270,6 +274,8 @@ pub(super) struct PoliceLights {
     switched: Option<f64>,
     interval: Option<f64>,
     chasing: bool,
+    /// The title's chases started, as last seen ([`PoliceLights::follow`]).
+    starts: u32,
 }
 
 /// What the police lights did ([`PoliceLights::update`]).
@@ -286,6 +292,11 @@ pub(super) enum Lights {
 /// The chase's pace is 0.714 s a switch, the police only alerted about
 /// 0.86 to 1.02 s (test D16); a frame (17 ms) either way keeps them apart.
 pub(super) const CHASE_SWITCH_S: f64 = 0.78;
+/// A switch quicker than this is not the chase's pace: test D17 had one
+/// 0.06 s after the last while the player was only wanted (it started a
+/// chase and its whoop), and one 0.09 to 0.13 s after the last as each chase
+/// ended (the light bar going to its red pulse).
+pub(super) const CHASE_MIN_S: f64 = 0.5;
 /// No switch for this long: not the chase's pace any more.
 pub(super) const CHASE_QUIET_S: f64 = 1.0;
 
@@ -301,7 +312,9 @@ impl PoliceLights {
         let last = self.shade.replace(shade);
         if switch(last, shade) {
             self.interval = self.switched.replace(now).map(|at| now - at);
-            let fast = self.interval.is_some_and(|interval| interval <= CHASE_SWITCH_S);
+            let fast = self
+                .interval
+                .is_some_and(|interval| (CHASE_MIN_S..=CHASE_SWITCH_S).contains(&interval));
             return match (self.chasing, fast) {
                 (true, true) => Lights::Switch(shade),
                 (false, true) => {
@@ -321,6 +334,43 @@ impl PoliceLights {
             return Lights::End;
         }
         Lights::Same
+    }
+
+    /// The light bar's colour at `now` (seconds) and the title's own chase
+    /// (`police::chase`: on, and how many have started): a chase starts and
+    /// ends when the title's flasher says so; on again without a new start
+    /// (the title paused) it is not a new one, but its light is set again.
+    pub(super) fn follow(
+        &mut self,
+        now: f64,
+        rgb: Option<[u8; 3]>,
+        chase: bool,
+        starts: u32,
+    ) -> Lights {
+        let shade = Shade::of(rgb);
+        let last = self.shade.replace(shade);
+        let switched = switch(last, shade);
+        if switched {
+            self.interval = self.switched.replace(now).map(|at| now - at);
+        }
+        let new = std::mem::replace(&mut self.starts, starts) != starts;
+        match (self.chasing, chase) {
+            (false, true) => {
+                self.chasing = true;
+                if new { Lights::Start(shade) } else { Lights::Switch(shade) }
+            }
+            (true, false) => {
+                self.chasing = false;
+                Lights::End
+            }
+            (true, true) if switched => Lights::Switch(shade),
+            _ => Lights::Same,
+        }
+    }
+
+    /// Whether a chase is on.
+    pub(super) fn chasing(&self) -> bool {
+        self.chasing
     }
 
     /// The time between the last two switches, in seconds.
@@ -419,9 +469,9 @@ pub(super) struct Whoop {
 /// Each part of a whoop: its length (s), and its pitch from and to (Hz).
 const WHOOP_PARTS: [(f64, f64, f64); 4] =
     [(0.22, 450.0, 1350.0), (0.13, 1350.0, 800.0), (0.22, 450.0, 1350.0), (0.13, 1350.0, 450.0)];
-/// The whoop's peak (about -30 dBFS before the stream's 19 dB; -26 was a
-/// little too loud in test D16).
-pub(super) const WHOOP_LEVEL: f32 = 0.032;
+/// The whoop's peak (about -34 dBFS before the stream's 19 dB; -26 was a
+/// little too loud in test D16, -30 still in D17).
+pub(super) const WHOOP_LEVEL: f32 = 0.02;
 /// The fade in and out at each part's ends (s).
 const WHOOP_FADE: f64 = 0.01;
 
@@ -491,12 +541,11 @@ impl LightLog {
         }
         self.last = rgb;
         let shade = Shade::of(rgb);
-        if switch(self.shade.replace(shade), shade) {
-            if let Some(at) = self.switched.replace(now)
-                && self.intervals.len() < LIGHT_LOG_INTERVALS
-            {
-                self.intervals.push(((now - at) * 100.0).round().clamp(0.0, 9_999.0) as u16);
-            }
+        if switch(self.shade.replace(shade), shade)
+            && let Some(at) = self.switched.replace(now)
+            && self.intervals.len() < LIGHT_LOG_INTERVALS
+        {
+            self.intervals.push(((now - at) * 100.0).round().clamp(0.0, 9_999.0) as u16);
         }
         let Some(rgb) = rgb else {
             return;
@@ -773,8 +822,11 @@ pub(super) struct Config {
     /// `rumble_balance` in a vehicle (-1 to 1; -1 all of the rumble in the
     /// left grip, twice as strong, and none in the right): test D15 found
     /// everything balanced at -0.3 but driving, which still felt stronger on
-    /// the right; at -1 (test D16) the right grip was missed, so the default
-    /// is -0.6 (the left 1.6 times, the right 0.4 times).
+    /// the right; at -1 (test D16) the right grip was missed, at -0.6 (the
+    /// left 1.6 times, the right 0.4 times; test D17) the right felt the
+    /// stronger again, though the log had the left grip at about four times
+    /// the right's speed: the controller's right grip is felt far more for its
+    /// speed. So the default is -0.85 (the left 1.85 times, the right 0.15).
     pub vehicle_balance: f32,
     /// The title's trigger effects (the PS5 build's adaptive triggers) and
     /// its trigger motor levels in the grips, times their usual (0 to 2; 0
@@ -959,7 +1011,7 @@ impl Default for Config {
             haptics_width: 2.0,
             rumble_steady: 0.7,
             vehicle_rumble: 0.9,
-            vehicle_balance: -0.6,
+            vehicle_balance: -0.85,
             trigger_feel: 1.0,
             trigger_hold: 0.05,
             phone: PhoneMode::Both,
@@ -1732,7 +1784,7 @@ mod tests {
         assert_eq!(config.reader, Reader::Larp, "larp reads the controller, Steam started or not");
         assert_eq!(config.rumble_source, RumbleSource::Both);
         assert_eq!(config.rumble_balance, -0.3, "the left grip stronger (tests D13, D14)");
-        assert_eq!(config.vehicle_balance, -0.6, "left strong in a vehicle (tests D15, D16)");
+        assert_eq!(config.vehicle_balance, -0.85, "left strong in a vehicle (tests D15-D17)");
         assert_eq!(config.police_radio, PoliceRadio::Driving, "the police radio while driving");
         assert_eq!((config.police_volume, config.led_brightness), (1.0, 100));
         assert!(config.police_light && config.police_siren);
@@ -2693,11 +2745,44 @@ mod tests {
         assert_eq!(lights.update(30.7, RED), Lights::Start(Shade::Red));
         assert_eq!(lights.update(30.8, Some([0x94, 0x4f, 0])), Lights::End);
         assert_eq!(lights.update(30.9, BLUE), Lights::Same, "after another colour: not a switch");
+        // Test D17: a stray quick switch while only wanted starts nothing,
+        // and a quick one in a chase (the light bar to its red pulse) ends
+        // it at once.
+        lights.update(40.0, RED);
+        assert_eq!(lights.update(40.86, BLUE), Lights::Same);
+        assert_eq!(lights.update(40.92, RED), Lights::Same, "0.06 s: not a chase");
+        assert_eq!(lights.update(41.63, BLUE), Lights::Start(Shade::Blue));
+        assert_eq!(lights.update(42.34, RED), Lights::Switch(Shade::Red));
+        assert_eq!(lights.update(43.05, BLUE), Lights::Switch(Shade::Blue));
+        assert_eq!(lights.update(43.14, Some([0xfa, 0, 0])), Lights::End, "0.09 s after the last");
+        assert_eq!(lights.update(43.2, Some([0xf9, 0, 0])), Lights::Same, "its red pulse");
         // The light bar's own blue, the PS5 build's default, to red: a
         // switch, but the first, so no pace yet.
         let mut fresh = PoliceLights::default();
         fresh.update(0.0, HOME);
         assert_eq!(fresh.update(0.3, RED), Lights::Same);
+    }
+
+    #[test]
+    fn a_chase_follows_the_titles_own() {
+        let mut lights = PoliceLights::default();
+        // Wanted (the slow pace): no chase.
+        assert_eq!(lights.follow(0.0, RED, false, 0), Lights::Same);
+        assert_eq!(lights.follow(0.86, BLUE, false, 0), Lights::Same);
+        // The title's flasher at the chase's pace: a chase at once, on the
+        // light bar's colour, then each switch.
+        assert_eq!(lights.follow(1.0, BLUE, true, 1), Lights::Start(Shade::Blue));
+        assert!(lights.chasing());
+        assert_eq!(lights.follow(1.2, BLUE, true, 1), Lights::Same);
+        assert_eq!(lights.follow(1.714, RED, true, 1), Lights::Switch(Shade::Red));
+        // Not updated for a while (a pause), then on again: no new start.
+        assert_eq!(lights.follow(2.0, RED, false, 1), Lights::End);
+        assert_eq!(lights.follow(9.0, RED, true, 1), Lights::Switch(Shade::Red));
+        // Over (the minimap only red again): at once, whatever the colour.
+        assert_eq!(lights.follow(10.0, BLUE, false, 1), Lights::End);
+        assert!(!lights.chasing());
+        // Seen again: a new start.
+        assert_eq!(lights.follow(20.0, RED, true, 2), Lights::Start(Shade::Red));
     }
 
     #[test]

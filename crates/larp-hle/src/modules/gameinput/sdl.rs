@@ -54,7 +54,7 @@ use super::tones::{self, PhoneVoice, Recorder, TonePort};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, devices, haptics, host, lock,
-    playstation, steaminput,
+    playstation, police, steaminput,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -79,9 +79,6 @@ const RUMBLE_STEP: u16 = 1024;
 const HAPTIC_REPORT: Duration = Duration::from_secs(30);
 /// A chase starting again this soon after one ended gets no second whoop.
 const WHOOP_AGAIN: Duration = Duration::from_secs(4);
-/// The controller's light keeps the chase's last colour this long after
-/// the chase's pace stops, in case it goes on (a hitch of the game).
-const LIGHT_GRACE: Duration = Duration::from_secs(1);
 /// After a report the controller's light did not take, the next try.
 const LIGHT_RETRY: Duration = Duration::from_millis(30);
 /// Tries of a light report at once, 2 ms apart.
@@ -911,20 +908,21 @@ struct Thread<'a> {
     phone_audio: Option<PhoneAudio>,
     /// The title's police lights ([`PoliceLights`]) since `started`, its
     /// light bar's colours for `play.log`, the siren whoop playing and when
-    /// it started, and when the last chase ended.
+    /// it started, when the last chase ended, and the folder for the game's
+    /// sound at chase starts (`LARP_PHONE_RECORD`'s) and how many are there.
     police: PoliceLights,
     started: Instant,
     light_log: LightLog,
     whoop: Option<(Whoop, Instant)>,
     chase_ended: Option<Instant>,
+    tape_folder: Option<PathBuf>,
+    tapes: u32,
     /// The controller's light ([`Thread::flush_light`]): the colour the
-    /// police lights want on it (none: its own), when a chase's end gives it
-    /// back, the colour it shows and whether larp's colour is on (as the
-    /// controller last took them), when to try again after a failed report
-    /// and how many failed in a row, whether larp has set it at all, and
-    /// whether SDL cannot (said once).
+    /// police lights want on it (none: its own), the colour it shows and
+    /// whether larp's colour is on (as the controller last took them), when
+    /// to try again after a failed report and how many failed in a row,
+    /// whether larp has set it at all, and whether SDL cannot (said once).
     led_want: Option<Shade>,
-    led_off_at: Option<Instant>,
     led: Option<Shade>,
     led_override: bool,
     led_retry: Instant,
@@ -1027,8 +1025,11 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         light_log: LightLog::default(),
         whoop: None,
         chase_ended: None,
+        tape_folder: std::env::var_os("LARP_PHONE_RECORD")
+            .filter(|path| !path.is_empty())
+            .and_then(|path| PathBuf::from(path).parent().map(PathBuf::from)),
+        tapes: 0,
         led_want: None,
-        led_off_at: None,
         led: None,
         led_override: false,
         led_retry: Instant::now(),
@@ -1685,36 +1686,34 @@ impl Thread<'_> {
                     "host pads: police radio to the Steam Controller (2026), last 30 s"
                 );
             }
-            let heard = haptics::take_radio_heard();
-            if !heard.is_empty() {
-                let seconds: Vec<String> = heard
-                    .iter()
-                    .map(|(db, lag, chance)| format!("{db:.0}/{chance:.0}@{lag}"))
-                    .collect();
-                tracing::info!(
-                    "host pads: police radio in the game's own mix, each second with radio (gain \
-                     dB less chance / chance dB @ frame lag): {}",
-                    seconds.join(" ")
-                );
-            }
         }
     }
 
-    /// The police, for a Steam Controller (2026): the scanner's radio on it
-    /// as `steam_police_radio` says, its light red and blue with the title's
-    /// police lights (`steam_police_light`), and a siren whoop on it as they
-    /// start (`steam_police_siren`).
+    /// The police, for a Steam Controller (2026): its light red and blue in
+    /// a chase (`steam_police_light`), a siren whoop on it as one starts
+    /// (`steam_police_siren`), and the scanner's radio on it in one as
+    /// `steam_police_radio` says. A chase is the title's own where its light
+    /// bar flasher is read (`police`), else found from the light bar's pace.
     fn police(&mut self, now: Instant, driving: bool) {
         if !self.pads.iter().flatten().any(|pad| pad.steam.is_some()) {
             return;
         }
         let config = self.steam_config;
-        let radio = self.phone_audio.is_some() && config.police_radio.wants(driving);
-        haptics::police_radio(radio, config.police_volume);
         let colour = playstation::title_lightbar();
         let since = now.saturating_duration_since(self.started).as_secs_f64();
         self.light_log.note(since, colour);
-        let lights = self.police.update(since, colour);
+        let game = police::chase(now);
+        let lights = match game {
+            Some(chase) => self.police.follow(since, colour, chase.on, chase.starts),
+            None => self.police.update(since, colour),
+        };
+        // The radio only in a chase (test D17: "only when I am wanted with
+        // the red and blue light").
+        let radio = self.phone_audio.is_some()
+            && config.police_radio.wants(driving)
+            && self.police.chasing();
+        haptics::police_radio(radio, config.police_volume);
+        haptics::chase_tape(self.tape_folder.is_some() && self.phone_audio.is_some());
         // A chase that starts again within WHOOP_AGAIN of the last one's end
         // (a hitch of the game, most likely) gets no second whoop.
         let again =
@@ -1723,43 +1722,44 @@ impl Thread<'_> {
             && config.police_volume > 0.0
             && self.phone_audio.is_some()
             && !again;
+        let by = if game.is_some() { "the game's flasher" } else { "the light bar's pace" };
         match lights {
             Lights::Start(_) => {
                 tracing::info!(
+                    by,
                     switch_s = format_args!("{:.2}", self.police.period().unwrap_or(0.0)),
                     siren,
                     light = config.police_light,
-                    "host pads: police lights: a chase started (the game's light bar switches between red and \
-                     blue at the chase's pace)"
+                    "host pads: police lights: a chase started"
                 );
                 if siren {
                     self.whoop = Some((Whoop::new(haptics::PHONE_RATE), now));
                 }
+                haptics::mark_chase_start();
             }
             Lights::End => {
                 self.chase_ended = Some(now);
                 tracing::info!(
+                    by,
                     switch_s = format_args!("{:.2}", self.police.period().unwrap_or(0.0)),
-                    "host pads: police lights: the chase's pace stopped"
+                    "host pads: police lights: the chase ended"
                 );
             }
             Lights::Same | Lights::Switch(_) => {}
         }
         if config.police_light {
             match lights {
-                Lights::Start(shade) | Lights::Switch(shade) => {
+                Lights::Start(shade) | Lights::Switch(shade) if shade != Shade::Other => {
                     self.led_want = Some(shade);
-                    self.led_off_at = None;
                 }
-                Lights::End => self.led_off_at = Some(now + LIGHT_GRACE),
-                Lights::Same => {}
-            }
-            if self.led_off_at.is_some_and(|at| now >= at) {
-                self.led_off_at = None;
-                self.led_want = None;
+                // Its own light again at once (test D17: after the chase it
+                // took "a little while" to be white again).
+                Lights::End => self.led_want = None,
+                _ => {}
             }
         }
         self.flush_light(now);
+        self.write_tapes();
         let mut ended = false;
         if let Some((whoop, since)) = &mut self.whoop {
             let rate = f64::from(haptics::PHONE_RATE);
@@ -1771,6 +1771,38 @@ impl Thread<'_> {
         }
         if ended {
             self.whoop = None;
+        }
+    }
+
+    /// Writes the game's sound kept around chase starts beside the phone's
+    /// recording, as `chase-start-1.wav` and on ([`haptics::take_chase_tapes`]).
+    fn write_tapes(&mut self) {
+        let Some(folder) = &self.tape_folder else {
+            return;
+        };
+        for samples in haptics::take_chase_tapes() {
+            self.tapes += 1;
+            let path = folder.join(format!("chase-start-{}.wav", self.tapes));
+            let data: Vec<u8> = samples
+                .iter()
+                .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
+                .collect();
+            let mut bytes = tones::wav_header(haptics::PHONE_RATE, data.len() as u32).to_vec();
+            bytes.extend_from_slice(&data);
+            match std::fs::write(&path, bytes) {
+                Ok(()) => tracing::info!(
+                    path = %path.display(),
+                    start_s = haptics::TAPE_LEAD_S,
+                    "host pads: police lights: the game's own sound around the chase's start \
+                     written down (its main mix; the start at start_s)"
+                ),
+                Err(e) => tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "host pads: police lights: the game's sound around the chase's start could not \
+                     be written"
+                ),
+            }
         }
     }
 

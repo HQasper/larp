@@ -30,6 +30,7 @@ mod haptics;
 mod taps;
 mod pcm;
 mod playstation;
+mod police;
 mod ps5_trigger;
 mod script;
 mod sdl;
@@ -105,12 +106,14 @@ pub fn xinput_pad_present() -> bool {
 }
 
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
-/// dynamic lightbar, and USB PadHaptics audio hooks, and registers a console
-/// control handler so Ctrl+C / console close releases active triggers cleanly.
+/// dynamic lightbar, police light bar flasher and USB PadHaptics audio hooks,
+/// and registers a console control handler so Ctrl+C / console close releases
+/// active triggers cleanly.
 pub fn install_dualsense_triggers() {
     #[cfg(windows)]
     {
         playstation::install_hook();
+        police::install();
         haptics::install();
         install_console_ctrl_handler();
     }

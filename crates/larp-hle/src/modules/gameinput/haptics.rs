@@ -280,120 +280,68 @@ static SCANNERS_KNOWN: AtomicBool = AtomicBool::new(false);
 static RADIO_DESCRIBED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 static RADIO_FRAMES: AtomicU32 = AtomicU32::new(0);
 static RADIO_PEAK: AtomicU32 = AtomicU32::new(0);
-/// The radio's level on the controller before `steam_police_volume`: 9 dB
+/// The radio's level on the controller before `steam_police_volume`: 12 dB
 /// under its own (test D16: at its own level, with the stream's 19 dB, the
 /// stream sat at the limiter in 158 of 194 half-seconds, and sounded a
-/// little rough).
-const RADIO_LEVEL: f32 = 0.355;
-/// How loud the game itself plays the radio ([`RadioHeard`]).
-static HEARD: Mutex<RadioHeard> = Mutex::new(RadioHeard::new());
+/// little rough; at -9 dB, test D17: clear, a little loud).
+const RADIO_LEVEL: f32 = 0.25;
+/// The game's own sound around a chase's start, for the test copy
+/// ([`Tape`]): on while a Steam Controller (2026) plays the police lights
+/// and a folder is given for it, and a start to keep.
+static TAPE: Mutex<Tape> = Mutex::new(Tape::new());
+static TAPE_ON: AtomicBool = AtomicBool::new(false);
+static TAPE_MARK: AtomicBool = AtomicBool::new(false);
 
-/// Frames of the radio kept to look for in the main mix: the main mix may
-/// be stepped before or after the scanner's groups in a frame, and what
-/// the game makes of a positional group may come a frame or more later;
-/// the oldest is for comparison, a frame the radio's later ones are not.
-const HEARD_FRAMES: usize = 8;
-const HEARD_LAGS: usize = 4;
-const HEARD_UNRELATED: usize = HEARD_FRAMES - 1;
-/// Mixer frames (256 samples at 48 kHz) in a second, about.
-const HEARD_SECOND: u32 = 188;
-/// The most seconds kept for the log.
-const HEARD_KEPT: usize = 30;
+/// The game's own sound kept from before a chase's start, and after it.
+const TAPE_BEFORE: usize = RATE as usize * 2;
+const TAPE_AFTER: usize = RATE as usize * 3;
+/// The most starts kept.
+const TAPES: usize = 3;
 
-/// How loud the game plays the police radio, for the log: the radio's
-/// frames (the scanner's groups, mono, at their own level) looked for in
-/// the main mix's (group 0's) at its output step. Per second: the radio's
-/// gain in the mix, `sqrt(sum over frames and channels of <mix, radio>^2 /
-/// sum of <radio, radio>^2)`, at the best of [`HEARD_LAGS`] frame lags,
-/// that lag, less what an unrelated radio frame gives (chance alone), and
-/// that. `ScannerPos` is positional: its group has the radio at one
-/// level wherever the police car is, and the game makes it quieter by
-/// distance after it; test D16 had the controller play it when it was not
-/// heard in the game.
-struct RadioHeard {
-    /// The radio added since the main mix's last step.
-    pending: [f32; FRAME],
-    frames: [[f32; FRAME]; HEARD_FRAMES],
-    energy: [f64; HEARD_FRAMES],
-    newest: usize,
-    /// Sums for the second so far, per lag and for the unrelated frame.
-    num: [f64; HEARD_LAGS + 1],
-    den: [f64; HEARD_LAGS + 1],
-    steps: u32,
-    /// The seconds with radio: best gain (dB), its lag, unrelated (dB).
-    seconds: Vec<(f32, u8, f32)>,
+/// The game's main mix (group 0, its channels averaged, before anything of
+/// larp's is added), kept for [`TAPE_BEFORE`] all the time and, from a
+/// chase's start, [`TAPE_AFTER`] more: test D17 found larp's whoop unlike
+/// the police car's own and a little late, and the game's sirens are mixed
+/// with the rest of its world's sounds (no group of their own), so the
+/// sound it plays as the police see the player is kept to be compared.
+struct Tape {
+    ring: Vec<f32>,
+    at: usize,
+    rolling: Option<Vec<f32>>,
+    done: Vec<Vec<f32>>,
+    taken: usize,
 }
 
-impl RadioHeard {
+impl Tape {
     const fn new() -> Self {
-        Self {
-            pending: [0.0; FRAME],
-            frames: [[0.0; FRAME]; HEARD_FRAMES],
-            energy: [0.0; HEARD_FRAMES],
-            newest: 0,
-            num: [0.0; HEARD_LAGS + 1],
-            den: [0.0; HEARD_LAGS + 1],
-            steps: 0,
-            seconds: Vec::new(),
-        }
+        Self { ring: Vec::new(), at: 0, rolling: None, done: Vec::new(), taken: 0 }
     }
 
-    /// Adds a frame of the radio (one channel) to the one being gathered.
-    fn note(&mut self, mono: &[f32]) {
-        for (pending, sample) in self.pending.iter_mut().zip(mono) {
-            *pending += sample;
+    /// A frame of the main mix (one channel); `mark`: a chase starts now.
+    fn push(&mut self, mono: &[f32], mark: bool) {
+        if self.ring.is_empty() {
+            self.ring = vec![0.0; TAPE_BEFORE];
         }
-    }
-
-    /// At the main mix's output step: its channels' frames.
-    fn step(&mut self, channels: &[&[f32]]) {
-        self.newest = (self.newest + 1) % HEARD_FRAMES;
-        self.frames[self.newest] = std::mem::replace(&mut self.pending, [0.0; FRAME]);
-        self.energy[self.newest] =
-            self.frames[self.newest].iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-        for lag in 0..=HEARD_LAGS {
-            let back = if lag == HEARD_LAGS { HEARD_UNRELATED } else { lag };
-            let at = (self.newest + HEARD_FRAMES - back) % HEARD_FRAMES;
-            let energy = self.energy[at];
-            if energy < 1e-9 {
-                continue;
+        if mark && self.rolling.is_none() && self.taken + self.done.len() < TAPES {
+            let (newer, older) = self.ring.split_at(self.at);
+            self.rolling = Some(older.iter().chain(newer).copied().collect());
+        }
+        if let Some(rolling) = &mut self.rolling {
+            rolling.extend_from_slice(mono);
+            if rolling.len() >= TAPE_BEFORE + TAPE_AFTER {
+                rolling.truncate(TAPE_BEFORE + TAPE_AFTER);
+                self.done.extend(self.rolling.take());
             }
-            let radio = &self.frames[at];
-            let projected: f64 = channels
-                .iter()
-                .map(|channel| {
-                    let dot: f64 =
-                        channel.iter().zip(radio).map(|(&m, &r)| f64::from(m) * f64::from(r)).sum();
-                    dot * dot
-                })
-                .sum();
-            self.num[lag] += projected;
-            self.den[lag] += energy * energy;
         }
-        self.steps += 1;
-        if self.steps < HEARD_SECOND {
-            return;
+        for &sample in mono {
+            self.ring[self.at] = sample;
+            self.at = (self.at + 1) % TAPE_BEFORE;
         }
-        // Power ratios; the unrelated frame's is what the rest of the mix
-        // gives by chance, taken off the best lag's.
-        let ratio = |lag: usize| (self.den[lag] > 0.0).then(|| self.num[lag] / self.den[lag]);
-        let db = |ratio: f64| (10.0 * ratio.max(1e-12).log10()) as f32;
-        let best = (0..HEARD_LAGS)
-            .filter_map(|lag| ratio(lag).map(|r| (r, lag)))
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((r, lag)) = best
-            && self.seconds.len() < HEARD_KEPT
-        {
-            let chance = ratio(HEARD_LAGS).unwrap_or(0.0);
-            self.seconds.push((db(r - chance), lag as u8, db(chance)));
-        }
-        self.steps = 0;
-        self.num = [0.0; HEARD_LAGS + 1];
-        self.den = [0.0; HEARD_LAGS + 1];
     }
 
-    fn clear(&mut self) {
-        *self = Self::new();
+    fn take(&mut self) -> Vec<Vec<f32>> {
+        self.taken += self.done.len();
+        std::mem::take(&mut self.done)
     }
 }
 
@@ -514,7 +462,6 @@ pub(super) fn steam_phone(on: bool, speakers: bool) -> bool {
     if !on {
         PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner()).clear();
         RADIO.store(false, Ordering::Release);
-        HEARD.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     if !(on && speakers) {
         ECHO.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -546,12 +493,26 @@ pub(super) fn take_radio_stats() -> (u32, f32) {
     (frames, f32::from_bits(RADIO_PEAK.swap(0, Ordering::Relaxed)))
 }
 
-/// How loud the game played the radio, per second with radio since the
-/// last call ([`RadioHeard`]): the gain in the main mix (dB), its lag in
-/// frames, and the same against an unrelated frame.
-pub(super) fn take_radio_heard() -> Vec<(f32, u8, f32)> {
-    std::mem::take(&mut HEARD.lock().unwrap_or_else(|e| e.into_inner()).seconds)
+/// Keeps the game's own sound around chase starts ([`Tape`]) while `on`.
+pub(super) fn chase_tape(on: bool) {
+    TAPE_ON.store(on, Ordering::Release);
 }
+
+/// A chase starts now: its sound is kept ([`Tape`]).
+pub(super) fn mark_chase_start() {
+    if TAPE_ON.load(Ordering::Acquire) {
+        TAPE_MARK.store(true, Ordering::Release);
+    }
+}
+
+/// The game's sound around chase starts kept since the last call (one
+/// channel, [`RATE`] a second, [`TAPE_BEFORE`] of it before each start).
+pub(super) fn take_chase_tapes() -> Vec<Vec<f32>> {
+    TAPE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// The part of each kept chase start before it, in seconds.
+pub(super) const TAPE_LEAD_S: f32 = TAPE_BEFORE as f32 / RATE as f32;
 
 /// Adds larp's own sound (one channel, [`RATE`] a second, made as time
 /// goes) to what the controller plays, while it plays the `Pad` group.
@@ -839,8 +800,8 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
             } else if let Some(which) = scanner(base, group) {
                 take_radio(group, which);
             } else if group != 0 && MAIN_GROUP.load(Ordering::Relaxed) == group {
-                if RADIO.load(Ordering::Relaxed) {
-                    look_for_radio(group);
+                if TAPE_ON.load(Ordering::Relaxed) {
+                    keep_main_mix(group);
                 }
                 if PHONE_SPEAKERS.load(Ordering::Relaxed) {
                     add_echo(group);
@@ -965,36 +926,38 @@ unsafe fn take_radio(group: usize, which: usize) {
         RADIO_PEAK.fetch_max((peak * gain).to_bits(), Ordering::Relaxed);
         RADIO_FRAMES.fetch_add(1, Ordering::Relaxed);
         note_mono(FROM_SCANNER[which], left, right, gain);
-        let mut mono = [0.0f32; FRAME];
-        for ((mono, l), r) in mono.iter_mut().zip(left).zip(right) {
-            *mono = 0.5 * (l + r);
-        }
-        HEARD.lock().unwrap_or_else(|e| e.into_inner()).note(&mono);
     }
 }
 
-/// Looks for the radio in the main mix `group`'s frame, before anything of
-/// ours is added to it ([`RadioHeard`]).
+/// Keeps the main mix `group`'s frame ([`Tape`]), before anything of ours
+/// is added to it.
 ///
 /// # Safety
 /// `group` is the title's main mix, during its output step.
-unsafe fn look_for_radio(group: usize) {
+unsafe fn keep_main_mix(group: usize) {
+    let mut mono = [0.0f32; FRAME];
     // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
-        let channels = channels.min(16);
         let buffers = (group + GROUP_BUFFERS) as *const *const f32;
-        let mut frames: [&[f32]; 16] = [&[]; 16];
         let mut count = 0;
-        for channel in 0..channels {
+        for channel in 0..channels.min(16) {
             let buffer = *buffers.add(channel);
-            if !buffer.is_null() {
-                frames[count] = std::slice::from_raw_parts(buffer, FRAME);
-                count += 1;
+            if buffer.is_null() {
+                continue;
             }
+            for (mono, &sample) in mono.iter_mut().zip(std::slice::from_raw_parts(buffer, FRAME)) {
+                *mono += sample;
+            }
+            count += 1;
         }
-        HEARD.lock().unwrap_or_else(|e| e.into_inner()).step(&frames[..count]);
+        if count > 1 {
+            let share = 1.0 / count as f32;
+            mono.iter_mut().for_each(|sample| *sample *= share);
+        }
     }
+    let mark = TAPE_MARK.swap(false, Ordering::AcqRel);
+    TAPE.lock().unwrap_or_else(|e| e.into_inner()).push(&mono, mark);
 }
 
 /// Whether the title's stores of the police scanner's group indices are
@@ -2131,43 +2094,38 @@ mod tests {
     }
 
     #[test]
-    fn the_radio_is_found_in_the_mix_at_its_lag_and_level() {
-        let mut heard = RadioHeard::new();
-        // A noise-like radio; the mix has it a frame later at a quarter
-        // (-12 dB) on two channels' worth (left 0.2, right 0.15: 0.25 in
-        // all), over an unrelated sound as loud as the radio itself.
-        let mut seed = 1u32;
-        let mut noise = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
-        };
-        let mut previous = [0.0f32; FRAME];
-        for _ in 0..HEARD_SECOND {
-            let radio: Vec<f32> = (0..FRAME).map(|_| noise()).collect();
-            let other: Vec<f32> = (0..FRAME).map(|_| noise()).collect();
-            // The two scanner groups' frames add up.
-            heard.note(&radio.iter().map(|s| 0.5 * s).collect::<Vec<_>>());
-            heard.note(&radio.iter().map(|s| 0.5 * s).collect::<Vec<_>>());
-            let left: Vec<f32> = (0..FRAME).map(|i| 0.2 * previous[i] + other[i]).collect();
-            let right: Vec<f32> = (0..FRAME).map(|i| 0.15 * previous[i] - other[i]).collect();
-            heard.step(&[&left, &right]);
-            previous.copy_from_slice(&radio);
+    fn a_chase_start_keeps_the_sound_before_and_after_it() {
+        let mut tape = Tape::new();
+        let frame = |n: usize| [n as f32; FRAME];
+        // More than the part before goes by; then a start.
+        let before = TAPE_BEFORE / FRAME + 3;
+        for n in 0..before {
+            tape.push(&frame(n), false);
         }
-        let seconds = std::mem::take(&mut heard.seconds);
-        assert_eq!(seconds.len(), 1);
-        let (db, lag, unrelated) = seconds[0];
-        assert_eq!(lag, 1, "a frame later");
-        assert!((db - 20.0 * 0.25f32.log10()).abs() < 1.0, "about -12 dB: {db}");
-        assert!(unrelated < db - 6.0, "chance alone well under it: {unrelated}");
-        // No radio: once its last frames are out of reach, no second kept.
-        for _ in 0..HEARD_SECOND {
-            heard.step(&[&[0.5; FRAME]]);
+        tape.push(&frame(before), true);
+        let after = TAPE_AFTER / FRAME + 2;
+        for n in before + 1..before + after {
+            tape.push(&frame(n), false);
         }
-        heard.seconds.clear();
-        for _ in 0..HEARD_SECOND {
-            heard.step(&[&[0.5; FRAME]]);
+        let kept = tape.take();
+        assert_eq!(kept.len(), 1);
+        let kept = &kept[0];
+        assert_eq!(kept.len(), TAPE_BEFORE + TAPE_AFTER);
+        // In order: the last TAPE_BEFORE samples before the start, the
+        // start's frame first after them.
+        assert_eq!(kept[TAPE_BEFORE - 1], (before - 1) as f32);
+        assert_eq!(kept[TAPE_BEFORE], before as f32);
+        assert_eq!(kept[0], (before - TAPE_BEFORE / FRAME) as f32);
+        assert!(kept.windows(2).all(|pair| pair[0] <= pair[1]));
+        // At most TAPES starts, all told.
+        for _ in 0..TAPES + 2 {
+            tape.push(&frame(0), true);
+            for _ in 0..after {
+                tape.push(&frame(0), false);
+            }
         }
-        assert!(heard.seconds.is_empty());
+        assert_eq!(tape.take().len(), TAPES - 1);
+        assert!(tape.take().is_empty());
     }
 
     #[test]
