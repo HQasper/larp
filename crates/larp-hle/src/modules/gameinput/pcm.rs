@@ -28,9 +28,12 @@
 //! time (the "very little crackling / popping" heard). So the stream goes
 //! at the controller's pace: it measures the time a report takes and takes
 //! the sound that much faster (resampled: the pitch is kept if the
-//! controller plays the samples as they come, which the little crackle in
-//! D13 suggests), and a little faster or slower to keep about 30 ms in
-//! hand. Only a long hold (150 ms in hand) is still cut, with a fade.
+//! controller plays the samples as they come, and test D14 heard it in
+//! tune with the headphones), and a little faster or slower to keep about
+//! 30 ms in hand. Only a long hold (150 ms in hand) is still cut, with a
+//! fade. What crackle D14 still heard, while calling, was the phone's
+//! ticks: most of their sound lies between 4 and 8 kHz, which the stream
+//! folds back below 4 kHz; the low-pass now cuts it far more.
 //!
 //! [`Shaper`] turns the `Pad` group's samples (48 kHz, one channel) into
 //! the stream's: a high-pass (the controller is to sound like a speaker,
@@ -214,15 +217,19 @@ impl Biquad {
 /// Below this the phone's sounds are cut (Hz): test D9 felt 180 Hz more
 /// than heard it, and the grips already carry the rumble.
 const HIGH_PASS_HZ: f64 = 150.0;
-/// The low-pass, as a share of the stream's rate (3.3 kHz at 8 kHz), as
-/// the three sections of a sixth-order Butterworth: 6 kHz, which would
-/// come back as 2 kHz, is down 29 dB.
-const LOW_PASS_SHARE: f64 = 0.4125;
-const BUTTERWORTH_Q: [f64; 3] = [0.517_638_1, std::f64::consts::FRAC_1_SQRT_2, 1.931_851_7];
+/// The low-pass, as a share of the stream's rate (2.88 kHz at 8 kHz), as
+/// the four sections of an eighth-order Butterworth. What the stream would
+/// fold back below 4 kHz is down 23 dB at 4 kHz, 31 dB at 4.5 kHz (back as
+/// 3.3 to 3.5 kHz) and 51 dB at 6 kHz. The sixth-order one at 3.3 kHz
+/// before it let 4.5 kHz through at -16 dB: the crackle of the phone's
+/// ticks while calling (test D14).
+const LOW_PASS_SHARE: f64 = 0.36;
+const BUTTERWORTH_Q: [f64; 4] = [0.509_795_6, 0.601_344_9, 0.899_976_2, 2.562_915_4];
 /// The gain the phone's sounds get (dB), before `steam_phone_volume`: a
-/// sound at -22 dBFS comes to full scale; the limiter keeps the louder
-/// ones there. 24 dB was "a very little too loud" (test D13).
-const BASE_GAIN_DB: f32 = 22.0;
+/// sound at -19 dBFS comes to full scale; the limiter keeps the louder
+/// ones there. 24 dB was "a very little too loud" (test D13), 22 dB still
+/// "a little too loud" (test D14).
+const BASE_GAIN_DB: f32 = 19.0;
 /// The limiter: the loudest the stream peaks at (of full scale), and how
 /// fast it lets go (its envelope falls to a tenth in about 80 ms).
 const CEILING: f32 = 0.9;
@@ -243,7 +250,7 @@ pub(super) struct Shaper {
     until: f64,
     previous: f64,
     high: Biquad,
-    low: [Biquad; 3],
+    low: [Biquad; 4],
     gain: f32,
     envelope: f32,
     release: f32,
@@ -283,8 +290,8 @@ impl Shaper {
     pub(super) fn push(&mut self, samples: &[f32], out: &mut VecDeque<i16>) {
         for &sample in samples {
             let sample = if sample.is_finite() { f64::from(sample) } else { 0.0 };
-            let [first, second, third] = &mut self.low;
-            let filtered = third.run(second.run(first.run(self.high.run(sample))));
+            let filtered =
+                self.low.iter_mut().fold(self.high.run(sample), |x, section| section.run(x));
             let previous = std::mem::replace(&mut self.previous, filtered);
             self.until -= 1.0;
             if self.until > 0.0 {
@@ -874,9 +881,9 @@ mod tests {
         let mut shaper = Shaper::new(RATE, Format::Ulaw8k, 1.0);
         shaper.push(&sine(440.0, 0.01, RATE as usize), &mut out);
         assert_eq!(out.len(), 8000, "8 kHz out of 48");
-        // -40 dBFS, 22 dB up: -18 dBFS.
+        // -40 dBFS, 19 dB up: -21 dBFS.
         let peak = f32::from(peak_of(&out, 800)) / 32767.0;
-        assert!((20.0 * peak.log10() + 18.0).abs() < 0.5, "{peak}");
+        assert!((20.0 * peak.log10() + 21.0).abs() < 0.5, "{peak}");
         let mut out = VecDeque::new();
         let mut shaper = Shaper::new(RATE, Format::Ulaw8k, 1.0);
         shaper.push(&sine(440.0, 0.5, RATE as usize), &mut out);
@@ -887,7 +894,7 @@ mod tests {
         let mut quieter = Shaper::new(RATE, Format::Ulaw8k, 0.5);
         quieter.push(&sine(440.0, 0.01, RATE as usize), &mut out);
         let peak = f32::from(peak_of(&out, 800)) / 32767.0;
-        assert!((20.0 * peak.log10() + 24.0).abs() < 0.5, "volume 0.5: 6 dB less, {peak}");
+        assert!((20.0 * peak.log10() + 27.0).abs() < 0.5, "volume 0.5: 6 dB less, {peak}");
     }
 
     #[test]
@@ -900,10 +907,13 @@ mod tests {
         };
         let middle = level(1000.0);
         assert!(level(40.0) < middle / 10.0, "a hum, cut by the high-pass");
-        assert!(level(6000.0) < middle / 20.0, "past 4 kHz, cut before every sixth sample");
-        assert!(level(4500.0) < middle / 4.0, "just past 4 kHz");
+        assert!(level(6000.0) < middle / 100.0, "past 4 kHz, cut before every sixth sample");
+        // Test D14: the phone's ticks while calling, 4 to 8 kHz, came back
+        // at 3.3 to 3.5 kHz as crackle.
+        assert!(level(4500.0) < middle / 25.0, "just past 4 kHz: {}", level(4500.0) / middle);
+        assert!(level(4200.0) < middle / 10.0, "{}", level(4200.0) / middle);
         assert!(level(440.0) > middle * 0.9, "the phone's band kept");
-        assert!(level(3000.0) > middle * 0.7, "the phone's band kept");
+        assert!(level(2500.0) > middle * 0.8, "the phone's band kept");
         let mut out = VecDeque::new();
         let odd = [f32::NAN, f32::INFINITY, 0.0, 0.0, 0.0, 0.0];
         Shaper::new(RATE, Format::Ulaw8k, 1.0).push(&odd, &mut out);
@@ -918,7 +928,7 @@ mod tests {
         shaper.push(&sine(440.0, 0.01, RATE as usize), &mut out);
         assert!(out.len().abs_diff(7750) <= 1, "a second in, 7750 out: {}", out.len());
         let peak = f32::from(peak_of(&out, 800)) / 32767.0;
-        assert!((20.0 * peak.log10() + 18.0).abs() < 0.5, "the level kept: {peak}");
+        assert!((20.0 * peak.log10() + 21.0).abs() < 0.5, "the level kept: {peak}");
     }
 
     /// A streamer fed `seconds` of a 440 Hz tone at -30 dBFS.

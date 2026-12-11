@@ -198,10 +198,10 @@ pub(super) enum PhoneRate {
     /// As the connection takes it: 8 kHz over the Puck, 4 kHz over
     /// Bluetooth.
     Auto,
-    /// 8 kHz: the sound up to 3.3 kHz.
+    /// 8 kHz: the sound up to 2.9 kHz.
     Full,
     /// 4 kHz: half the reports (steam-controller-live-haptics calls it
-    /// clean on a busy radio), the sound up to 1.65 kHz.
+    /// clean on a busy radio), the sound up to 1.45 kHz.
     Half,
 }
 
@@ -589,8 +589,8 @@ impl Default for Config {
     /// right for the same speeds; its Steam Controller (2026) driver gives
     /// both 0, and SDL 3.4 lets no one else set it. A balance of -0.1 (the
     /// left 1.1 times, the right 0.9 times, about 1.7 dB apart) does much
-    /// the same; test D13 still felt the right grip stronger, so -0.2 (1.2
-    /// and 0.8 times, 3.5 dB apart).
+    /// the same; tests D13 and D14 still felt the right grip stronger, so
+    /// -0.3 (1.3 and 0.7 times, 5.4 dB apart).
     fn default() -> Self {
         Self {
             grips: [
@@ -611,7 +611,7 @@ impl Default for Config {
             invert_y: false,
             rumble_strength: 0.7,
             rumble_mix: 1.0,
-            rumble_balance: -0.2,
+            rumble_balance: -0.3,
             rumble_source: RumbleSource::Both,
             haptics_strength: 1.0,
             haptics_width: 2.0,
@@ -1351,7 +1351,7 @@ mod tests {
         assert_eq!(config.gyro, Gyro::Aim, "the gyro aims while aiming only");
         assert_eq!(config.reader, Reader::Larp, "larp reads the controller, Steam started or not");
         assert_eq!(config.rumble_source, RumbleSource::Both);
-        assert_eq!(config.rumble_balance, -0.2, "the left grip stronger (test D13)");
+        assert_eq!(config.rumble_balance, -0.3, "the left grip stronger (tests D13, D14)");
         assert_eq!(config.rumble_steady, 0.7, "a steady rumble eased");
         assert_eq!(config.rumble_strength, 0.7, "test D11: a little less");
         assert_eq!(config.vehicle_rumble, 0.9, "and in a vehicle less still");
@@ -1386,7 +1386,7 @@ mod tests {
             ("steam_invert_y", "1"),
             ("steam_rumble_strength", "0.5"),
             ("steam_rumble_mix", "1.5"),
-            ("steam_rumble_balance", "-0.3"),
+            ("steam_rumble_balance", "-0.4"),
             ("steam_reader", "steam_input"),
             ("steam_rumble_source", "Haptics"),
             ("steam_haptics_strength", "1.5"),
@@ -1412,7 +1412,7 @@ mod tests {
         assert!(config.invert_y);
         assert_eq!(config.rumble_strength, 0.5);
         assert_eq!(config.rumble_mix, 1.0, "out of range keeps the default");
-        assert_eq!(config.rumble_balance, -0.3);
+        assert_eq!(config.rumble_balance, -0.4);
         assert_eq!(config.reader, Reader::Steam);
         assert_eq!(config.rumble_source, RumbleSource::Haptics);
         assert_eq!(config.haptics_strength, 1.5);
@@ -1654,9 +1654,9 @@ mod tests {
         // from the haptic sounds, not the title's two motors).
         let (left, right) = config.rumble(0, FULL);
         assert_eq!((left, right), (26_214, 26_214));
-        // In the grips, toward the left by default (rumble_balance -0.2:
-        // 1.2 and 0.8 times).
-        assert_eq!(config.game_rumble(0, FULL), (31_457, 20_971));
+        // In the grips, toward the left by default (rumble_balance -0.3:
+        // 1.3 and 0.7 times).
+        assert_eq!(config.game_rumble(0, FULL), (34_078, 18_350));
         // Both motors full: both grips at the strength.
         assert_eq!(config.rumble(FULL, FULL), (52_428, 52_428));
         // Silence stays silence.
