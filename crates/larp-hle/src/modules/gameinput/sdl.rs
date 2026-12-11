@@ -242,8 +242,8 @@ struct Newer {
     /// it, the grips buzz instead.
     gamepad_path: Option<unsafe extern "C" fn(Gamepad) -> *const c_char>,
     /// `SDL_SendGamepadEffect` (SDL 3.2): a Steam Controller (2026) takes a
-    /// 64-byte feature report through it, which sets its light's brightness
-    /// ([`steamcontroller::led_report`]).
+    /// 64-byte feature report through it, which sets its light's colour
+    /// ([`steamcontroller::light_colour_report`]).
     send_effect: Option<unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool>,
 }
 
@@ -836,13 +836,13 @@ struct Thread<'a> {
     phone_audio: Option<PhoneAudio>,
     /// The title's police lights ([`PoliceLights`]) since `started`, its
     /// light bar's colours for `play.log`, the siren whoop playing and when
-    /// it started, the controller's light's brightness as larp last set it,
-    /// and whether that failed (said once).
+    /// it started, the colour larp shows on the controller's light (none:
+    /// its own), and whether that failed (said once).
     police: PoliceLights,
     started: Instant,
     light_log: LightLog,
     whoop: Option<(Whoop, Instant)>,
-    led: Option<u8>,
+    led: Option<Shade>,
     led_refused: bool,
 }
 
@@ -1589,10 +1589,9 @@ impl Thread<'_> {
     }
 
     /// The police, for a Steam Controller (2026): the scanner's radio on it
-    /// as `steam_police_radio` says, its light blinking with the title's
-    /// police lights (`steam_police_light`: lit on red, dark on blue, as its
-    /// light takes no colour), and a siren whoop on it as they start
-    /// (`steam_police_siren`).
+    /// as `steam_police_radio` says, its light red and blue with the title's
+    /// police lights (`steam_police_light`), and a siren whoop on it as they
+    /// start (`steam_police_siren`).
     fn police(&mut self, now: Instant, driving: bool) {
         if !self.pads.iter().flatten().any(|pad| pad.steam.is_some()) {
             return;
@@ -1623,10 +1622,8 @@ impl Thread<'_> {
         }
         if config.police_light {
             match lights {
-                Lights::Start(shade) | Lights::Switch(shade) => {
-                    self.set_led(if shade == Shade::Red { config.led_brightness } else { 0 });
-                }
-                Lights::End => self.set_led(config.led_brightness),
+                Lights::Start(shade) | Lights::Switch(shade) => self.set_light(Some(shade)),
+                Lights::End => self.set_light(None),
                 Lights::Same => {}
             }
         }
@@ -1644,10 +1641,11 @@ impl Thread<'_> {
         }
     }
 
-    /// Sets the light of each Steam Controller (2026) larp reads to
-    /// `brightness` (0 to 100).
-    fn set_led(&mut self, brightness: u8) {
-        if self.led == Some(brightness) || self.led_refused {
+    /// Shows `shade` (red or blue) on the light of each Steam Controller
+    /// (2026) larp reads, or (`None`) gives the light back to the
+    /// controller.
+    fn set_light(&mut self, shade: Option<Shade>) {
+        if self.led == shade || self.led_refused {
             return;
         }
         let Some(send) = self.newer.send_effect else {
@@ -1658,31 +1656,44 @@ impl Thread<'_> {
             );
             return;
         };
-        let report = steamcontroller::led_report(brightness);
+        let mut reports = Vec::with_capacity(2);
+        if self.led.is_none() {
+            reports.push(steamcontroller::light_override_report(true));
+        }
+        match shade {
+            Some(shade) => reports.extend(steamcontroller::light_colour_report(
+                shade,
+                self.steam_config.led_brightness,
+            )),
+            None => reports.push(steamcontroller::light_override_report(false)),
+        }
         for (slot, pad) in self.pads.iter().enumerate() {
             let Some(pad) = pad.as_ref().filter(|pad| pad.steam.is_some() && !pad.emulated) else {
                 continue;
             };
-            // SAFETY: an open gamepad and the report's 64 bytes.
-            let sent = unsafe { send(pad.gamepad, report.as_ptr().cast(), report.len() as c_int) };
-            if !sent {
-                self.led_refused = true;
-                tracing::warn!(
-                    slot,
-                    "host pads: Steam Controller (2026): SDL did not set its light ({}); it stays as it is",
-                    self.api.error()
-                );
-                return;
+            for report in &reports {
+                // SAFETY: an open gamepad and the report's 64 bytes.
+                let sent =
+                    unsafe { send(pad.gamepad, report.as_ptr().cast(), report.len() as c_int) };
+                if !sent {
+                    self.led_refused = true;
+                    tracing::warn!(
+                        slot,
+                        "host pads: Steam Controller (2026): SDL did not set its light ({}); it \
+                         stays as it is",
+                        self.api.error()
+                    );
+                    return;
+                }
             }
             if self.led.is_none() {
                 tracing::info!(
                     slot,
-                    brightness,
-                    "host pads: Steam Controller (2026): its light blinks with the police lights"
+                    "host pads: Steam Controller (2026): its light shows the police lights"
                 );
             }
         }
-        self.led = Some(brightness);
+        self.led = shade;
     }
 
     /// Closes the pads and stops SDL.
@@ -1690,10 +1701,8 @@ impl Thread<'_> {
         if let Some(audio) = self.phone_audio.take() {
             audio.stream.stop();
         }
-        if self.led.is_some() {
-            // The light as it is between the police lights' blinks.
-            self.set_led(self.steam_config.led_brightness);
-        }
+        // The controller's own light again.
+        self.set_light(None);
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };

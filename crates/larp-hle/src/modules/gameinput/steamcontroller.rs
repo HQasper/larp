@@ -324,17 +324,48 @@ impl PoliceLights {
     }
 }
 
-/// The controller's light at `brightness` (0 to 100): a 64-byte feature
-/// report (report 1) that sets one of its settings, as SDL's own driver for
-/// it sets lizard mode (`ID_SET_SETTINGS_VALUES`, 0x87, then the settings'
-/// length, 3 bytes: the setting's number, `SETTING_LED_USER_BRIGHTNESS`, 45,
-/// and its value, a u16). The light takes no colour: the settings Valve's
-/// header lists have the light's brightness only, and SDL's driver says it
-/// sets no LED colour.
-pub(super) fn led_report(brightness: u8) -> [u8; 64] {
+/// The controller's light is red, green, blue and white. Its firmware
+/// (build 69FE17FF, read on 2026-12-11; the command table there gives 0x87,
+/// 0x89 and 0x8E as SDL does) sets its colour with command 0xC5: four
+/// bytes, red, green, blue and white, each 0 to 100 (%). The light shows
+/// that colour, in place of its own patterns, while setting 37 is not 0.
+/// Both live in its RAM only: switched off and on again, it has its own
+/// light. A script sent these to the owner's controller (over the Puck,
+/// with the game closed): red, blue, red and blue every 0.25 s, then its
+/// own light again, all seen.
+const LIGHT_COLOUR: u8 = 0xc5;
+const LIGHT_OVERRIDE: u8 = 37;
+
+/// A 64-byte feature report (report 1) for the controller, as SDL's own
+/// driver for it sends one (its settings, for lizard mode) and as
+/// `SDL_SendGamepadEffect` hands it on: the command, the payload's length,
+/// the payload.
+fn feature_report(command: u8, payload: &[u8]) -> [u8; 64] {
     let mut report = [0u8; 64];
-    report[..6].copy_from_slice(&[1, 0x87, 3, 45, brightness.min(100), 0]);
+    report[0] = 1;
+    report[1] = command;
+    report[2] = payload.len() as u8;
+    report[3..3 + payload.len()].copy_from_slice(payload);
     report
+}
+
+/// The controller's light shows larp's colour (`on`) or its own again:
+/// setting 37 set (`ID_SET_SETTINGS_VALUES`, 0x87: the setting's number,
+/// its value as an i16).
+pub(super) fn light_override_report(on: bool) -> [u8; 64] {
+    feature_report(0x87, &[LIGHT_OVERRIDE, u8::from(on), 0])
+}
+
+/// The controller's light at the police lights' `shade` (red or blue; none
+/// for any other), at `brightness` (0 to 100 %).
+pub(super) fn light_colour_report(shade: Shade, brightness: u8) -> Option<[u8; 64]> {
+    let level = brightness.min(100);
+    let rgbw = match shade {
+        Shade::Red => [level, 0, 0, 0],
+        Shade::Blue => [0, 0, level, 0],
+        Shade::Other => return None,
+    };
+    Some(feature_report(LIGHT_COLOUR, &rgbw))
 }
 
 /// A police siren's quick whoop, made by larp (the title mixes its sirens
@@ -700,13 +731,12 @@ pub(super) struct Config {
     /// The police radio's and the siren whoop's level on the controller,
     /// times their usual (0 to 2; 0 off).
     pub police_volume: f32,
-    /// Whether the controller's light blinks with the title's police lights
-    /// ([`PoliceLights`]), and whether a siren whoop ([`Whoop`]) plays on it
-    /// when they start.
+    /// Whether the controller's light shows the title's police lights, red
+    /// and blue ([`PoliceLights`], [`light_colour_report`]), and whether a
+    /// siren whoop ([`Whoop`]) plays on it when they start.
     pub police_light: bool,
     pub police_siren: bool,
-    /// The light's brightness (0 to 100) while it is lit: between the
-    /// police lights' blinks and after them.
+    /// How bright the light's red and blue are (0 to 100 %).
     pub led_brightness: u8,
     /// The phone's sound's level on the controller (as sound or tones), or
     /// the grips' buzz while it rings, times its usual (0 to 2; 0 off).
@@ -2596,12 +2626,20 @@ mod tests {
     }
 
     #[test]
-    fn the_light_is_set_by_its_brightness_setting() {
-        let report = led_report(70);
-        assert_eq!(report.len(), 64, "SDL sends a 64-byte report as a feature report");
-        assert_eq!(report[..6], [1, 0x87, 3, 45, 70, 0]);
-        assert!(report[6..].iter().all(|&byte| byte == 0));
-        assert_eq!(led_report(255)[4], 100, "at most full");
+    fn the_lights_reports_are_the_ones_tried_on_the_controller() {
+        // As the 2026-12-11 script sent them: [1][command][length][payload].
+        let on = light_override_report(true);
+        assert_eq!(on.len(), 64, "SDL sends a 64-byte report as a feature report");
+        assert_eq!(on[..6], [1, 0x87, 3, 37, 1, 0]);
+        assert!(on[6..].iter().all(|&byte| byte == 0));
+        assert_eq!(light_override_report(false)[..6], [1, 0x87, 3, 37, 0, 0]);
+        let red = light_colour_report(Shade::Red, 100).unwrap();
+        assert_eq!(red[..7], [1, 0xc5, 4, 100, 0, 0, 0]);
+        assert!(red[7..].iter().all(|&byte| byte == 0));
+        assert_eq!(light_colour_report(Shade::Blue, 100).unwrap()[..7], [1, 0xc5, 4, 0, 0, 100, 0]);
+        assert_eq!(light_colour_report(Shade::Blue, 40).unwrap()[5], 40);
+        assert_eq!(light_colour_report(Shade::Red, 255).unwrap()[3], 100, "at most 100 %");
+        assert_eq!(light_colour_report(Shade::Other, 100), None);
     }
 
     #[test]
