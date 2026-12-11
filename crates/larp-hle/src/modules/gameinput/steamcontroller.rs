@@ -336,6 +336,37 @@ impl PoliceLights {
 const LIGHT_COLOUR: u8 = 0xc5;
 const LIGHT_OVERRIDE: u8 = 37;
 
+/// The controller's attributes are asked for with `ID_GET_ATTRIBUTES_VALUES`
+/// (0x83, nothing after it), sent as a feature report; the answer is read
+/// back as one (SDL's driver for the Steam Controller of 2015 does the same,
+/// reading up to ten times until the answer is 0x83's): the length, then 5
+/// bytes each, a tag and a u32. Tag 4 is the firmware's build time.
+pub(super) const ATTRIBUTES_REQUEST: [u8; 3] = [1, 0x83, 0];
+const ATTRIBUTE_FIRMWARE_BUILD: u8 = 4;
+
+/// The firmware builds whose light larp sets ([`light_colour_report`]):
+/// 6AE90BC5 (2026-11-02), the owner's controller's on 2026-12-11, where the
+/// script's red, blue and its own light again were seen; 69FE17FF
+/// (2026-05-08), the image whose code was read. Another build's light is
+/// left alone: its commands may mean something else.
+pub(super) const LIGHT_FIRMWARE: [u32; 2] = [0x6ae9_0bc5, 0x69fe_17ff];
+
+/// The attributes in the answer to [`ATTRIBUTES_REQUEST`] (tag, value), or
+/// none when it is not that answer.
+pub(super) fn parse_attributes(answer: &[u8]) -> Option<Vec<(u8, u32)>> {
+    if answer.get(..2)? != [1, 0x83] {
+        return None;
+    }
+    let body = answer.get(3..3 + usize::from(*answer.get(2)?))?;
+    let attribute = |at: &[u8]| (at[0], u32::from_le_bytes([at[1], at[2], at[3], at[4]]));
+    Some(body.chunks_exact(5).map(attribute).collect())
+}
+
+/// The firmware's build time among `attributes`.
+pub(super) fn firmware_build(attributes: &[(u8, u32)]) -> Option<u32> {
+    attributes.iter().find(|&&(tag, _)| tag == ATTRIBUTE_FIRMWARE_BUILD).map(|&(_, value)| value)
+}
+
 /// A 64-byte feature report (report 1) for the controller, as SDL's own
 /// driver for it sends one (its settings, for lizard mode) and as
 /// `SDL_SendGamepadEffect` hands it on: the command, the payload's length,
@@ -2640,6 +2671,39 @@ mod tests {
         assert_eq!(light_colour_report(Shade::Blue, 40).unwrap()[5], 40);
         assert_eq!(light_colour_report(Shade::Red, 255).unwrap()[3], 100, "at most 100 %");
         assert_eq!(light_colour_report(Shade::Other, 100), None);
+    }
+
+    #[test]
+    fn the_firmware_build_is_read_from_the_controllers_attributes() {
+        assert_eq!(ATTRIBUTES_REQUEST, [1, 0x83, 0]);
+        // The owner's controller's answer, read on 2026-12-11 (over the
+        // Puck, MI_02 Col03; the rest of the 64 bytes were 0).
+        let mut answer = [0u8; 64];
+        let read = [
+            0x01, 0x83, 0x1e, // the answer to 0x83, 30 bytes: six attributes
+            0x01, 0x02, 0x13, 0x00, 0x00, // 1, product
+            0x02, 0x00, 0x00, 0x00, 0x00, // 2, capabilities
+            0x0a, 0x2e, 0xf9, 0xd2, 0x68, // 10, the bootloader's build
+            0x04, 0xc5, 0x0b, 0xe9, 0x6a, // 4, the firmware's build
+            0x09, 0x48, 0x00, 0x00, 0x00, // 9, the board's revision
+            0x0b, 0xa0, 0x0f, 0x00, 0x00, // 11, the time between reports (µs)
+        ];
+        answer[..read.len()].copy_from_slice(&read);
+        let attributes = parse_attributes(&answer).unwrap();
+        assert_eq!(
+            attributes,
+            [(1, 0x1302), (2, 0), (10, 0x68d2_f92e), (4, 0x6ae9_0bc5), (9, 0x48), (11, 4000)],
+            "product 1302, bootloader and firmware build times, board 72, a report every 4 ms"
+        );
+        assert_eq!(firmware_build(&attributes), Some(0x6ae9_0bc5));
+        assert!(LIGHT_FIRMWARE.contains(&0x6ae9_0bc5), "the build the light was tried on");
+        assert!(!LIGHT_FIRMWARE.contains(&0x6ae9_0bc6));
+        // Not that answer, cut short, or without the build.
+        assert_eq!(parse_attributes(&[1, 0x87, 3, 37, 1, 0]), None);
+        assert_eq!(parse_attributes(&[0, 0x83, 0]), None);
+        assert_eq!(parse_attributes(&answer[..20]), None);
+        assert_eq!(parse_attributes(&[1, 0x83, 0]), Some(Vec::new()), "a slot with no controller");
+        assert_eq!(firmware_build(&[(1, 0x1302)]), None);
     }
 
     #[test]

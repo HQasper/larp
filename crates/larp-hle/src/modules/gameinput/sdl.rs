@@ -563,6 +563,14 @@ struct Pad {
     rumble: Option<((u16, u16), Instant)>,
 }
 
+impl Pad {
+    /// Whether larp sets this pad's light: a Steam Controller (2026) larp
+    /// reads, of a firmware build whose light it knows.
+    fn light(&self) -> bool {
+        !self.emulated && self.steam.as_ref().is_some_and(|steam| steam.light)
+    }
+}
+
 /// Whether `speeds` go out now, the pad holding `held` (sent when): when the
 /// title asked for speeds this tick (`asked`, as XInput does each time), when
 /// they stop, when a grip that follows the haptic sounds moved far enough
@@ -608,6 +616,9 @@ struct Steam {
     /// The grips' steady rumble eased (`steam_rumble_steady`).
     steady: SteadyEase,
     gyro: bool,
+    /// Whether its firmware is a build whose light larp sets
+    /// ([`steamcontroller::LIGHT_FIRMWARE`]).
+    light: bool,
     touchpads: c_int,
     touches: Touches,
     /// When it was last read.
@@ -662,6 +673,7 @@ impl Steam {
             triggers: TriggerFeel::default(),
             felt: Instant::now(),
             steady: SteadyEase::default(),
+            light: false,
             gyro,
             touchpads,
             touches,
@@ -1091,7 +1103,9 @@ impl Thread<'_> {
             );
             let steam = match (family, emulated) {
                 (Family::SteamController2026, false) => {
-                    let steam = Steam::open(&self.api, &self.newer, self.version, gamepad, slot);
+                    let mut steam =
+                        Steam::open(&self.api, &self.newer, self.version, gamepad, slot);
+                    steam.light = self.light_firmware(slot, gamepad);
                     self.hear_haptics(slot);
                     self.feel_triggers(slot);
                     self.feel_phone(slot, gamepad);
@@ -1130,7 +1144,7 @@ impl Thread<'_> {
             };
             let (state, _) = read_pad(&self.api, &self.newer, &self.steam_config, &mut pad);
             pad.state = state;
-            let reconnected = pad.steam.is_some() && self.led_used;
+            let reconnected = pad.light() && self.led_used;
             self.pads[slot] = Some(pad);
             if reconnected {
                 self.light_back(slot);
@@ -1648,6 +1662,67 @@ impl Thread<'_> {
         }
     }
 
+    /// Whether the Steam Controller (2026) in `slot` has a firmware build whose
+    /// light larp sets ([`steamcontroller::LIGHT_FIRMWARE`]), read from its
+    /// attributes when it connects (with `steam_police_light` on).
+    fn light_firmware(&self, slot: usize, gamepad: Gamepad) -> bool {
+        if !self.steam_config.police_light {
+            return false;
+        }
+        let Some(path_of) = self.newer.gamepad_path else {
+            tracing::info!(
+                slot,
+                "host pads: Steam Controller (2026): SDL has no SDL_GetGamepadPath, so its \
+                 firmware cannot be asked for; its light is left alone"
+            );
+            return false;
+        };
+        // SAFETY: an open gamepad; SDL's string or null, read at once.
+        let path = unsafe { text(path_of(gamepad)) };
+        let answer = tones::ask_feature(&path, &steamcontroller::ATTRIBUTES_REQUEST);
+        let build = answer.as_deref().map(|answer| {
+            steamcontroller::parse_attributes(answer)
+                .and_then(|attributes| steamcontroller::firmware_build(&attributes))
+        });
+        match build {
+            Ok(Some(build)) if steamcontroller::LIGHT_FIRMWARE.contains(&build) => {
+                tracing::info!(
+                    slot,
+                    build = format_args!("{build:08X}"),
+                    "host pads: Steam Controller (2026): a firmware build larp knows; its light \
+                     can show the police lights"
+                );
+                true
+            }
+            Ok(Some(build)) => {
+                tracing::info!(
+                    slot,
+                    build = format_args!("{build:08X}"),
+                    "host pads: Steam Controller (2026): a firmware build larp does not know; its \
+                     light is left alone (its light commands may differ)"
+                );
+                false
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    slot,
+                    "host pads: Steam Controller (2026): its attributes name no firmware build; \
+                     its light is left alone"
+                );
+                false
+            }
+            Err(why) => {
+                tracing::warn!(
+                    slot,
+                    path = %path,
+                    "host pads: Steam Controller (2026): its firmware could not be asked for \
+                     ({why}); its light is left alone"
+                );
+                false
+            }
+        }
+    }
+
     /// A Steam Controller (2026) connected after larp set the light: it may
     /// have gone mid-chase and kept larp's colour, so it gets its own light
     /// back; a chase going on sets it again at its next switch.
@@ -1655,7 +1730,7 @@ impl Thread<'_> {
         let Some(send) = self.newer.send_effect else {
             return;
         };
-        let Some(pad) = &self.pads[slot] else {
+        let Some(pad) = self.pads[slot].as_ref().filter(|pad| pad.light()) else {
             return;
         };
         let report = steamcontroller::light_override_report(false);
@@ -1692,7 +1767,7 @@ impl Thread<'_> {
             None => reports.push(steamcontroller::light_override_report(false)),
         }
         for (slot, pad) in self.pads.iter().enumerate() {
-            let Some(pad) = pad.as_ref().filter(|pad| pad.steam.is_some() && !pad.emulated) else {
+            let Some(pad) = pad.as_ref().filter(|pad| pad.light()) else {
                 continue;
             };
             for report in &reports {

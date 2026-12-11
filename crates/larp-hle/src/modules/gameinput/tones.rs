@@ -542,13 +542,13 @@ fn fft(re: &mut [f32], im: &mut [f32], twiddles: &[(f32, f32)]) {
 }
 
 #[cfg(windows)]
-pub(super) use port::TonePort;
+pub(super) use port::{TonePort, ask_feature};
 
 #[cfg(windows)]
 mod port {
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-        HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetPreparsedData,
-        HidP_GetCaps,
+        HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetFeature,
+        HidD_GetPreparsedData, HidD_SetFeature, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
@@ -567,6 +567,76 @@ mod port {
 
     /// How long a write may take before it is given up: a tone is short.
     const WRITE_MS: u32 = 20;
+
+    /// Reads of an answer to a feature request, 5 ms apart.
+    const ANSWER_READS: u32 = 10;
+
+    /// Sends `request` (its report number first) to the HID collection at
+    /// `path` as a feature report, and reads feature reports of the same
+    /// number back until one has `request`'s command (its second byte), on
+    /// a handle of its own, opened for this and closed after: the answer,
+    /// the collection's feature report length long.
+    pub(in super::super) fn ask_feature(path: &str, request: &[u8]) -> Result<Vec<u8>, String> {
+        if request.len() < 2 {
+            return Err("no command".to_owned());
+        }
+        let mut name: Vec<u16> = path.encode_utf16().collect();
+        name.push(0);
+        // SAFETY: a terminated path; no security attributes or template.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            // SAFETY: plain query.
+            return Err(format!("cannot open it (error {})", unsafe { GetLastError() }));
+        }
+        let answer = (|| {
+            let mut data = 0;
+            // SAFETY: the device is open and `data` is writable.
+            if !unsafe { HidD_GetPreparsedData(handle, &mut data) } {
+                return Err("no HID description".to_owned());
+            }
+            let mut caps = HIDP_CAPS::default();
+            // SAFETY: `data` was obtained above and is released right after.
+            let status = unsafe { HidP_GetCaps(data, &mut caps) };
+            // SAFETY: as above.
+            unsafe { HidD_FreePreparsedData(data) };
+            let length = usize::from(caps.FeatureReportByteLength);
+            if status != HIDP_STATUS_SUCCESS || length < request.len() {
+                return Err(format!("its feature reports are {length} bytes"));
+            }
+            let mut buffer = vec![0u8; length];
+            buffer[..request.len()].copy_from_slice(request);
+            // SAFETY: the buffer is `length` bytes, the collection's feature report length.
+            if !unsafe { HidD_SetFeature(handle, buffer.as_ptr().cast(), length as u32) } {
+                // SAFETY: plain query.
+                return Err(format!("it refused the request (error {})", unsafe { GetLastError() }));
+            }
+            for _ in 0..ANSWER_READS {
+                buffer.fill(0);
+                buffer[0] = request[0];
+                // SAFETY: as above.
+                let read =
+                    unsafe { HidD_GetFeature(handle, buffer.as_mut_ptr().cast(), length as u32) };
+                if read && buffer[1] == request[1] {
+                    return Ok(buffer);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(format!("no answer in {ANSWER_READS} reads"))
+        })();
+        // SAFETY: opened above, closed once.
+        unsafe { CloseHandle(handle) };
+        answer
+    }
 
     /// A Steam Controller (2026)'s HID collection, open for tone reports
     /// (and the phone's PCM stream, `pcm`).
