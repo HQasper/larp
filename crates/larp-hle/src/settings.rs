@@ -421,6 +421,7 @@ fn env_values(s: &Setting) -> String {
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
+        Target::FrameGenerationHold => format!("{}, or 0 to 2", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
         }
