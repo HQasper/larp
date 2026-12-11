@@ -205,6 +205,239 @@ pub(super) enum PhoneRate {
     Half,
 }
 
+/// When the police scanner's radio (the title's `ScannerFE` and
+/// `ScannerPos` mix groups) plays on a Steam Controller (2026) too, in the
+/// phone's stream (`steam_police_radio`); it stays on the speakers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PoliceRadio {
+    /// While the player is in a vehicle: the radio heard while driving.
+    Driving,
+    Always,
+    Off,
+}
+
+impl PoliceRadio {
+    /// Whether the radio plays on the controller now.
+    pub(super) fn wants(self, driving: bool) -> bool {
+        match self {
+            Self::Driving => driving,
+            Self::Always => true,
+            Self::Off => false,
+        }
+    }
+}
+
+/// A light bar colour as the police lights go: red, blue (the PS5 build's
+/// own colour, `[0, 0, 0x40]`, is blue too), or neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shade {
+    Red,
+    Blue,
+    Other,
+}
+
+impl Shade {
+    /// `rgb`'s shade: red or blue when that one is at least a quarter on and
+    /// over twice each of the others.
+    pub(super) fn of(rgb: Option<[u8; 3]>) -> Self {
+        let Some([red, green, blue]) = rgb.map(|rgb| rgb.map(u16::from)) else {
+            return Self::Other;
+        };
+        if red >= 0x40 && red > 2 * green.max(blue) {
+            Self::Red
+        } else if blue >= 0x40 && blue > 2 * green.max(red) {
+            Self::Blue
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The title's police lights on its light bar (the effects the PS5 build
+/// sends its light bar, which larp reads on every pad): while the police
+/// chase the player it switches between red and blue. [`POLICE_SWITCHES`]
+/// switches, each within [`POLICE_GAP_S`] of the one before, start a chase
+/// (one red flash, out and back, is not one); a colour that is neither, or
+/// no switch for that long, ends it.
+#[derive(Debug, Default)]
+pub(super) struct PoliceLights {
+    shade: Option<Shade>,
+    /// When the latest switches were, oldest first (at most
+    /// [`POLICE_SWITCHES`]).
+    switches: Vec<f64>,
+    chasing: bool,
+}
+
+/// What the police lights did ([`PoliceLights::update`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lights {
+    Same,
+    /// A chase started, on this shade.
+    Start(Shade),
+    /// They switched to this shade during a chase.
+    Switch(Shade),
+    End,
+}
+
+pub(super) const POLICE_GAP_S: f64 = 1.5;
+pub(super) const POLICE_SWITCHES: usize = 3;
+
+impl PoliceLights {
+    /// The light bar's colour at `now` (seconds).
+    pub(super) fn update(&mut self, now: f64, rgb: Option<[u8; 3]>) -> Lights {
+        let shade = Shade::of(rgb);
+        let last = self.shade.replace(shade);
+        let switched = matches!(
+            (last, shade),
+            (Some(Shade::Red), Shade::Blue) | (Some(Shade::Blue), Shade::Red)
+        );
+        if switched {
+            if self.switches.last().is_some_and(|&at| now - at > POLICE_GAP_S) {
+                self.switches.clear();
+            }
+            self.switches.push(now);
+            if self.switches.len() > POLICE_SWITCHES {
+                self.switches.remove(0);
+            }
+            if self.chasing {
+                return Lights::Switch(shade);
+            }
+            if self.switches.len() == POLICE_SWITCHES {
+                self.chasing = true;
+                return Lights::Start(shade);
+            }
+            return Lights::Same;
+        }
+        let quiet = self.switches.last().is_none_or(|&at| now - at > POLICE_GAP_S);
+        if self.chasing && (shade == Shade::Other || quiet) {
+            self.chasing = false;
+            self.switches.clear();
+            return Lights::End;
+        }
+        Lights::Same
+    }
+
+    /// The time from one switch to the next lately, in seconds.
+    pub(super) fn period(&self) -> Option<f64> {
+        let (first, last) = (self.switches.first()?, self.switches.last()?);
+        (self.switches.len() > 1).then(|| (last - first) / (self.switches.len() - 1) as f64)
+    }
+}
+
+/// The controller's light at `brightness` (0 to 100): a 64-byte feature
+/// report (report 1) that sets one of its settings, as SDL's own driver for
+/// it sets lizard mode (`ID_SET_SETTINGS_VALUES`, 0x87, then the settings'
+/// length, 3 bytes: the setting's number, `SETTING_LED_USER_BRIGHTNESS`, 45,
+/// and its value, a u16). The light takes no colour: the settings Valve's
+/// header lists have the light's brightness only, and SDL's driver says it
+/// sets no LED colour.
+pub(super) fn led_report(brightness: u8) -> [u8; 64] {
+    let mut report = [0u8; 64];
+    report[..6].copy_from_slice(&[1, 0x87, 3, 45, brightness.min(100), 0]);
+    report
+}
+
+/// A police siren's quick whoop, made by larp (the title mixes its sirens
+/// with the rest of the world's sounds, so its own cannot be taken apart):
+/// two quick rises from 450 to 1,350 Hz with short falls after them, 0.7 s
+/// in all, at [`WHOOP_LEVEL`]. One plays on the controller as a chase
+/// starts.
+#[derive(Debug)]
+pub(super) struct Whoop {
+    rate: f64,
+    made: usize,
+    phase: f64,
+}
+
+/// Each part of a whoop: its length (s), and its pitch from and to (Hz).
+const WHOOP_PARTS: [(f64, f64, f64); 4] =
+    [(0.22, 450.0, 1350.0), (0.13, 1350.0, 800.0), (0.22, 450.0, 1350.0), (0.13, 1350.0, 450.0)];
+/// The whoop's peak (about -26 dBFS before the stream's 19 dB: about the
+/// phone's ring).
+pub(super) const WHOOP_LEVEL: f32 = 0.05;
+/// The fade in and out at each part's ends (s).
+const WHOOP_FADE: f64 = 0.01;
+
+impl Whoop {
+    pub(super) fn new(rate: u32) -> Self {
+        Self { rate: f64::from(rate), made: 0, phase: 0.0 }
+    }
+
+    /// Its samples made so far.
+    pub(super) fn made(&self) -> usize {
+        self.made
+    }
+
+    /// Its length in samples.
+    pub(super) fn length(&self) -> usize {
+        WHOOP_PARTS.iter().map(|&(seconds, ..)| (seconds * self.rate).round() as usize).sum()
+    }
+
+    /// Appends up to `count` more of its samples, at `volume`, to `out`;
+    /// false once it has ended.
+    pub(super) fn fill(&mut self, count: usize, volume: f32, out: &mut Vec<f32>) -> bool {
+        let level = f64::from(WHOOP_LEVEL * volume.clamp(0.0, 2.0));
+        for _ in 0..count {
+            let mut at = self.made;
+            let mut part = None;
+            for &(seconds, from, to) in &WHOOP_PARTS {
+                let length = (seconds * self.rate).round() as usize;
+                if at < length {
+                    part = Some((at as f64 / length as f64, seconds, from, to));
+                    break;
+                }
+                at -= length;
+            }
+            let Some((through, seconds, from, to)) = part else {
+                return false;
+            };
+            let edge = (through.min(1.0 - through) * seconds / WHOOP_FADE).min(1.0);
+            self.phase = (self.phase + (from + (to - from) * through) / self.rate).fract();
+            out.push((level * edge * (std::f64::consts::TAU * self.phase).sin()) as f32);
+            self.made += 1;
+        }
+        self.made < self.length()
+    }
+}
+
+/// The title's light bar colours for `play.log`: how often it changed and
+/// the colours it showed since the last report.
+#[derive(Debug, Default)]
+pub(super) struct LightLog {
+    last: Option<[u8; 3]>,
+    changes: u32,
+    colours: Vec<[u8; 3]>,
+}
+
+impl LightLog {
+    pub(super) fn note(&mut self, rgb: Option<[u8; 3]>) {
+        if rgb == self.last {
+            return;
+        }
+        self.last = rgb;
+        let Some(rgb) = rgb else {
+            return;
+        };
+        self.changes += 1;
+        if self.colours.len() < 8 && !self.colours.contains(&rgb) {
+            self.colours.push(rgb);
+        }
+    }
+
+    /// The changes since the last call, when there were any.
+    pub(super) fn take(&mut self) -> Option<String> {
+        if self.changes == 0 {
+            return None;
+        }
+        let colours: Vec<String> =
+            self.colours.iter().map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect();
+        let seen = format!("{} changes, colours {}", self.changes, colours.join(" "));
+        self.changes = 0;
+        self.colours.clear();
+        Some(seen)
+    }
+}
+
 /// What the title's haptic sounds and the grips did, for `play.log`: whether
 /// the sounds are panned between left and right at all, and whether the
 /// grips were.
@@ -445,6 +678,11 @@ pub(super) struct Config {
     /// The title's rumble in a vehicle, times its usual (0 to 2), before the
     /// rest: test D11 found driving on the road still a little too strong.
     pub vehicle_rumble: f32,
+    /// `rumble_balance` in a vehicle (-1 to 1; -1, the default, all of the
+    /// rumble in the left grip, twice as strong, and none in the right): test
+    /// D15 found everything balanced at -0.3 but driving, which still felt
+    /// stronger on the right, and asked for as much on the left as can be.
+    pub vehicle_balance: f32,
     /// The title's trigger effects (the PS5 build's adaptive triggers) and
     /// its trigger motor levels in the grips, times their usual (0 to 2; 0
     /// off): a click where an effect's resistance begins or gives way, its
@@ -458,6 +696,18 @@ pub(super) struct Config {
     pub phone: PhoneMode,
     pub phone_sound: PhoneSound,
     pub phone_rate: PhoneRate,
+    pub police_radio: PoliceRadio,
+    /// The police radio's and the siren whoop's level on the controller,
+    /// times their usual (0 to 2; 0 off).
+    pub police_volume: f32,
+    /// Whether the controller's light blinks with the title's police lights
+    /// ([`PoliceLights`]), and whether a siren whoop ([`Whoop`]) plays on it
+    /// when they start.
+    pub police_light: bool,
+    pub police_siren: bool,
+    /// The light's brightness (0 to 100) while it is lit: between the
+    /// police lights' blinks and after them.
+    pub led_brightness: u8,
     /// The phone's sound's level on the controller (as sound or tones), or
     /// the grips' buzz while it rings, times its usual (0 to 2; 0 off).
     pub phone_volume: f32,
@@ -617,11 +867,17 @@ impl Default for Config {
             haptics_width: 2.0,
             rumble_steady: 0.7,
             vehicle_rumble: 0.9,
+            vehicle_balance: -1.0,
             trigger_feel: 1.0,
             trigger_hold: 0.05,
             phone: PhoneMode::Both,
             phone_sound: PhoneSound::Audio,
             phone_rate: PhoneRate::Auto,
+            police_radio: PoliceRadio::Driving,
+            police_volume: 1.0,
+            police_light: true,
+            police_siren: true,
+            led_brightness: 100,
             phone_volume: 1.0,
             reader: Reader::Larp,
         }
@@ -695,6 +951,31 @@ impl Config {
         take("steam_haptics_width", &mut |v| number(v, 0.0..=4.0, &mut config.haptics_width));
         take("steam_rumble_steady", &mut |v| number(v, 0.0..=1.0, &mut config.rumble_steady));
         take("steam_vehicle_rumble", &mut |v| number(v, 0.0..=2.0, &mut config.vehicle_rumble));
+        take("steam_vehicle_balance", &mut |v| number(v, -1.0..=1.0, &mut config.vehicle_balance));
+        take("steam_police_radio", &mut |v| {
+            config.police_radio = match v.trim().to_ascii_lowercase().as_str() {
+                "driving" | "vehicle" | "car" => PoliceRadio::Driving,
+                "always" | "on" | "1" => PoliceRadio::Always,
+                "off" | "0" | "none" => PoliceRadio::Off,
+                _ => return false,
+            };
+            true
+        });
+        take("steam_police_volume", &mut |v| number(v, 0.0..=2.0, &mut config.police_volume));
+        let on_off = |v: &str, at: &mut bool| {
+            *at = match v.trim().to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "yes" => true,
+                "off" | "0" | "false" | "no" | "none" => false,
+                _ => return false,
+            };
+            true
+        };
+        take("steam_police_light", &mut |v| on_off(v, &mut config.police_light));
+        take("steam_police_siren", &mut |v| on_off(v, &mut config.police_siren));
+        take("steam_led_brightness", &mut |v| {
+            let brightness = v.trim().parse::<u8>().ok().filter(|n| *n <= 100);
+            brightness.map(|n| config.led_brightness = n).is_some()
+        });
         take("steam_trigger_feel", &mut |v| number(v, 0.0..=2.0, &mut config.trigger_feel));
         take("steam_trigger_hold", &mut |v| number(v, 0.0..=0.15, &mut config.trigger_hold));
         take("steam_phone_volume", &mut |v| number(v, 0.0..=2.0, &mut config.phone_volume));
@@ -823,6 +1104,12 @@ impl Config {
         self.balance((speed(rumble_left.max(sound_left)), speed(rumble_right.max(sound_right))))
     }
 
+    /// These settings as the grips take them now: in a vehicle (`driving`),
+    /// the rumble balanced by `vehicle_balance`.
+    pub(super) fn balanced_for(&self, driving: bool) -> Self {
+        if driving { Self { rumble_balance: self.vehicle_balance, ..*self } } else { *self }
+    }
+
     /// The title's motor speeds as the grips take them: in a vehicle
     /// (`driving`), times `vehicle_rumble`.
     pub(super) fn vehicle(&self, (low, high): (u16, u16), driving: bool) -> (u16, u16) {
@@ -880,9 +1167,10 @@ impl Config {
     }
 
     /// The grips' speeds (left, right) moved toward one grip as
-    /// `rumble_balance` says; past full stays full.
+    /// `rumble_balance` says (-1 to 1, `vehicle_balance`'s range); past full
+    /// stays full.
     fn balance(&self, (left, right): (u16, u16)) -> (u16, u16) {
-        let balance = self.rumble_balance.clamp(-0.5, 0.5);
+        let balance = self.rumble_balance.clamp(-1.0, 1.0);
         if balance == 0.0 {
             return (left, right);
         }
@@ -1352,6 +1640,10 @@ mod tests {
         assert_eq!(config.reader, Reader::Larp, "larp reads the controller, Steam started or not");
         assert_eq!(config.rumble_source, RumbleSource::Both);
         assert_eq!(config.rumble_balance, -0.3, "the left grip stronger (tests D13, D14)");
+        assert_eq!(config.vehicle_balance, -1.0, "all on the left in a vehicle (test D15)");
+        assert_eq!(config.police_radio, PoliceRadio::Driving, "the police radio while driving");
+        assert_eq!((config.police_volume, config.led_brightness), (1.0, 100));
+        assert!(config.police_light && config.police_siren);
         assert_eq!(config.rumble_steady, 0.7, "a steady rumble eased");
         assert_eq!(config.rumble_strength, 0.7, "test D11: a little less");
         assert_eq!(config.vehicle_rumble, 0.9, "and in a vehicle less still");
@@ -1393,6 +1685,12 @@ mod tests {
             ("steam_haptics_width", "3"),
             ("steam_rumble_steady", "0.5"),
             ("steam_vehicle_rumble", "1.2"),
+            ("steam_vehicle_balance", "-0.8"),
+            ("steam_police_radio", "Always"),
+            ("steam_police_volume", "0.5"),
+            ("steam_police_light", "off"),
+            ("steam_police_siren", "Off"),
+            ("steam_led_brightness", "40"),
             ("steam_trigger_feel", "0.5"),
             ("steam_trigger_hold", "0.2"),
             ("steam_phone_volume", "1.5"),
@@ -1419,6 +1717,9 @@ mod tests {
         assert_eq!(config.haptics_width, 3.0);
         assert_eq!(config.rumble_steady, 0.5);
         assert_eq!(config.vehicle_rumble, 1.2);
+        assert_eq!((config.vehicle_balance, config.police_radio), (-0.8, PoliceRadio::Always));
+        assert_eq!((config.police_volume, config.led_brightness), (0.5, 40));
+        assert!(!config.police_light && !config.police_siren);
         assert_eq!(config.trigger_feel, 0.5);
         assert_eq!(config.trigger_hold, 0.05, "out of range keeps the default");
         assert_eq!((config.phone, config.phone_volume), (PhoneMode::Buzz, 1.5));
@@ -2190,6 +2491,15 @@ mod tests {
         let leaning = Config { rumble_balance: -0.2, ..config };
         let (left, right) = leaning.grips((0, 0), [0.0; 2], [0.5, 0.5], 0.0, false);
         assert!(left > right, "balanced as the rest of the rumble: {left} {right}");
+        // In a vehicle, `vehicle_balance` instead (test D15: the right still
+        // felt stronger while driving, all else balanced).
+        let both = Config { rumble_mix: 1.0, vehicle_balance: -0.5, ..leaning };
+        assert_eq!(both.balanced_for(false).game_rumble(0, 32_768), both.game_rumble(0, 32_768));
+        assert_eq!(both.balanced_for(true).game_rumble(0, 32_768), (24_576, 8_192));
+        let all_left = Config { vehicle_balance: -1.0, ..both };
+        assert_eq!(all_left.balanced_for(true).game_rumble(0, 32_768), (32_768, 0));
+        assert!(!PoliceRadio::Driving.wants(false) && PoliceRadio::Driving.wants(true));
+        assert!(PoliceRadio::Always.wants(false) && !PoliceRadio::Off.wants(true));
         let neither = Config { trigger_feel: 0.0, trigger_hold: 0.0, ..config };
         assert!(!neither.wants_triggers());
         assert_eq!(config.grips((0, 0), [0.0; 2], [0.25, 0.0], 0.5, false), (32_768, 32_768));
@@ -2240,5 +2550,94 @@ mod tests {
         ring(&mut buzz, 2_000, 0.01, true);
         let long = ring(&mut buzz, 300, 0.01, true);
         assert!(long[5..].iter().all(|&(speed, _)| speed == 0.0), "past 20 s: none");
+    }
+
+    const RED: Option<[u8; 3]> = Some([0xff, 0, 0]);
+    const BLUE: Option<[u8; 3]> = Some([0, 0, 0xff]);
+    const HOME: Option<[u8; 3]> = Some([0, 0, 0x40]);
+
+    #[test]
+    fn the_light_bars_shades() {
+        assert_eq!(Shade::of(RED), Shade::Red);
+        assert_eq!(Shade::of(BLUE), Shade::Blue);
+        assert_eq!(Shade::of(HOME), Shade::Blue, "the PS5 build's own colour");
+        assert_eq!(Shade::of(Some([0x94, 0x4f, 0])), Shade::Other, "amber");
+        assert_eq!(Shade::of(Some([0xf3, 0x30, 0xd9])), Shade::Other, "magenta");
+        assert_eq!(Shade::of(Some([0xff; 3])), Shade::Other);
+        assert_eq!(Shade::of(Some([0x30, 0, 0])), Shade::Other, "too dark");
+        assert_eq!(Shade::of(None), Shade::Other);
+    }
+
+    #[test]
+    fn three_quick_switches_between_red_and_blue_start_a_chase_and_a_pause_ends_it() {
+        let mut lights = PoliceLights::default();
+        assert_eq!(lights.update(0.0, HOME), Lights::Same);
+        // One red flash, out and back: no chase.
+        assert_eq!(lights.update(1.0, RED), Lights::Same);
+        assert_eq!(lights.update(1.3, HOME), Lights::Same);
+        assert_eq!(lights.update(5.0, HOME), Lights::Same);
+        // The police lights: red and blue every 0.4 s.
+        assert_eq!(lights.update(10.0, RED), Lights::Same, "the old switches are too old");
+        assert_eq!(lights.update(10.4, BLUE), Lights::Same);
+        assert_eq!(lights.update(10.8, RED), Lights::Start(Shade::Red));
+        assert!((lights.period().unwrap() - 0.4).abs() < 1e-9);
+        assert_eq!(lights.update(11.0, RED), Lights::Same);
+        assert_eq!(lights.update(11.2, BLUE), Lights::Switch(Shade::Blue));
+        assert_eq!(lights.update(11.6, RED), Lights::Switch(Shade::Red));
+        assert_eq!(lights.update(12.5, RED), Lights::Same, "a slower blink goes on");
+        assert_eq!(lights.update(13.2, RED), Lights::End, "no switch for 1.5 s");
+        assert_eq!(lights.update(13.3, RED), Lights::Same);
+        // Another chase, ended by a colour that is neither.
+        lights.update(20.0, BLUE);
+        lights.update(20.3, RED);
+        assert_eq!(lights.update(20.6, BLUE), Lights::Start(Shade::Blue));
+        assert_eq!(lights.update(20.7, Some([0x94, 0x4f, 0])), Lights::End);
+        assert_eq!(lights.update(20.8, RED), Lights::Same);
+    }
+
+    #[test]
+    fn the_light_is_set_by_its_brightness_setting() {
+        let report = led_report(70);
+        assert_eq!(report.len(), 64, "SDL sends a 64-byte report as a feature report");
+        assert_eq!(report[..6], [1, 0x87, 3, 45, 70, 0]);
+        assert!(report[6..].iter().all(|&byte| byte == 0));
+        assert_eq!(led_report(255)[4], 100, "at most full");
+    }
+
+    #[test]
+    fn the_whoop_rises_and_falls_for_0_7_s_and_ends() {
+        let mut whoop = Whoop::new(48_000);
+        assert_eq!(whoop.length(), 33_600);
+        let mut samples = Vec::new();
+        assert!(whoop.fill(10_000, 1.0, &mut samples));
+        assert!(!whoop.fill(40_000, 1.0, &mut samples), "it ends");
+        assert_eq!(samples.len(), 33_600);
+        assert!(!whoop.fill(10, 1.0, &mut samples));
+        assert_eq!(samples.len(), 33_600, "nothing after the end");
+        let peak = samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!((peak - WHOOP_LEVEL).abs() < 0.002, "{peak}");
+        assert!(samples[0].abs() < 1e-3 && samples[33_599].abs() < 1e-3, "it fades in and out");
+        // Its pitch: zero crossings in the first rise's last 20 ms (near
+        // 1,350 Hz) against its first 20 ms after the fade (near 450 Hz).
+        let crossings =
+            |part: &[f32]| part.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        let low = crossings(&samples[480..1_440]);
+        let high = crossings(&samples[9_600..10_560]);
+        assert!((18..=24).contains(&low) && (46..=56).contains(&high), "{low} {high}");
+        let mut quiet = Whoop::new(48_000);
+        let mut half = Vec::new();
+        quiet.fill(5_000, 0.5, &mut half);
+        assert!((half[4_000] - 0.5 * samples[4_000]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_light_bar_log_counts_changes_and_names_colours() {
+        let mut log = LightLog::default();
+        assert_eq!(log.take(), None);
+        for rgb in [HOME, HOME, RED, BLUE, RED, None, RED] {
+            log.note(rgb);
+        }
+        assert_eq!(log.take().as_deref(), Some("5 changes, colours #000040 #ff0000 #0000ff"));
+        assert_eq!(log.take(), None);
     }
 }

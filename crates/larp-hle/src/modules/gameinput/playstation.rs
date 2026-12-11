@@ -607,6 +607,15 @@ pub(super) fn lightbar() -> Option<[u8; 3]> {
     }
 }
 
+/// The light bar colour the title's own effects asked for last (`None`:
+/// none yet), whatever the F10 menu or `LARP_DS_LIGHTBAR` show on a
+/// DualSense: a Steam Controller (2026) follows its police lights.
+pub(super) fn title_lightbar() -> Option<[u8; 3]> {
+    *TITLE_LIGHTBAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The colour the PS5 build puts back with a type 2 effect on the light bar.
 const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
 

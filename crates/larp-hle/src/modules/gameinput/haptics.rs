@@ -61,6 +61,14 @@
 //! 500-ms windows whose peak is at or above `LARP_HAPTICS_LEVEL_DB`
 //! (default -60 dBFS) are one event; two quiet windows end it.
 //!
+//! The police scanner's radio has two mono groups of its own, `ScannerFE`
+//! and `ScannerPos`, which the Xbox build makes and sends on to the speakers.
+//! While a Steam Controller (2026) plays the `Pad` group and
+//! `steam_police_radio` asks for it (by default while the player is in a
+//! vehicle), the hook also keeps those groups' frames for it, mixed with the
+//! `Pad` group's ([`police_radio`]); the radio stays on the speakers. larp's
+//! own siren whoop joins them the same way ([`add_police_audio`]).
+//!
 //! A Steam Controller (2026) gets the same sounds as rumble (its grips take
 //! only a speed each through SDL): while one is read and
 //! `steam_rumble_source` is not `game`, the hook also notes each side's
@@ -147,6 +155,15 @@ const ROUTE6_BRANCH_BYTES: [u8; 6] = [0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00];
 const NOP6: [u8; 6] = [0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00];
 /// The `Pad` group's channels.
 const PAD_CHANNELS: u32 = 2;
+
+/// The police scanner's groups, `ScannerFE` and `ScannerPos` (each mono):
+/// where their indices are kept (u16 fields beside `PadHaptics`'s), and the
+/// title's stores of them right after making each (`mov [rip+..], ax`),
+/// checked before the groups are read.
+const SCANNERS: [(usize, usize, [u8; 7]); 2] = [
+    (0xaa3_692e, 0x5cb_29cb, [0x66, 0x89, 0x05, 0x5c, 0x3f, 0xd8, 0x04]),
+    (0xaa3_6930, 0x5cb_288f, [0x66, 0x89, 0x05, 0x9a, 0x40, 0xd8, 0x04]),
+];
 
 /// Samples per channel in a mixer frame.
 const FRAME: usize = 256;
@@ -246,12 +263,75 @@ static ROUTE_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// The u32 in our page the route rewrite's stub sets to 1 each time a voice
 /// with route 6 (a sound for the pad speaker) is updated (0: not hooked).
 static PHONE_SLOT: AtomicUsize = AtomicUsize::new(0);
-/// Whether a Steam Controller (2026) plays the `Pad` group, and the group's
-/// frames for it, one channel, not yet taken (at most [`PHONE_AUDIO_MAX`]).
+/// Whether a Steam Controller (2026) plays the `Pad` group, and the sounds
+/// for it, one channel, not yet taken (at most [`PHONE_AUDIO_MAX`]): the
+/// group's, the police radio's and larp's siren whoop ([`PhoneMix`]).
 static STEAM_PHONE: AtomicBool = AtomicBool::new(false);
-static PHONE_AUDIO: Mutex<Vec<f32>> = Mutex::new(Vec::new());
-/// Half a second of the `Pad` group's samples: what is older is dropped.
+static PHONE_AUDIO: Mutex<PhoneMix> = Mutex::new(PhoneMix::new());
+/// Half a second of samples: what is older is dropped.
 const PHONE_AUDIO_MAX: usize = RATE as usize / 2;
+/// Whether the police scanner's groups play on the controller too, at what
+/// gain (f32 bits), whether their indices' stores are the expected code,
+/// whether each group's first frame was described, and their frames and
+/// loudest sample (f32 bits) since the log last took them.
+static RADIO: AtomicBool = AtomicBool::new(false);
+static RADIO_GAIN: AtomicU32 = AtomicU32::new(0);
+static SCANNERS_KNOWN: AtomicBool = AtomicBool::new(false);
+static RADIO_DESCRIBED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static RADIO_FRAMES: AtomicU32 = AtomicU32::new(0);
+static RADIO_PEAK: AtomicU32 = AtomicU32::new(0);
+
+/// The sources of [`PhoneMix`]: the `Pad` group, the scanner's two groups,
+/// and larp's own sounds.
+const FROM_PAD: usize = 0;
+const FROM_SCANNER: [usize; 2] = [1, 2];
+const FROM_LARP: usize = 3;
+
+/// The sounds a Steam Controller (2026) plays, one channel, oldest first.
+/// The mixer steps each group on its own and skips a silent one, so each
+/// source adds its samples after its own last ones (`at`), on top of what
+/// the others added there: sources heard at once are mixed, not queued one
+/// after the other. Taking them all starts every source afresh at the
+/// front.
+struct PhoneMix {
+    samples: Vec<f32>,
+    at: [usize; 4],
+}
+
+impl PhoneMix {
+    const fn new() -> Self {
+        Self { samples: Vec::new(), at: [0; 4] }
+    }
+
+    fn add(&mut self, source: usize, samples: &[f32]) {
+        let start = self.at[source].min(self.samples.len());
+        let end = start + samples.len();
+        if self.samples.len() < end {
+            self.samples.resize(end, 0.0);
+        }
+        for (mixed, sample) in self.samples[start..end].iter_mut().zip(samples) {
+            *mixed += sample;
+        }
+        self.at[source] = end;
+        if self.samples.len() > PHONE_AUDIO_MAX {
+            let extra = self.samples.len() - PHONE_AUDIO_MAX;
+            self.samples.drain(..extra);
+            for at in &mut self.at {
+                *at = at.saturating_sub(extra);
+            }
+        }
+    }
+
+    fn take(&mut self, out: &mut Vec<f32>) {
+        out.append(&mut self.samples);
+        self.at = [0; 4];
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.at = [0; 4];
+    }
+}
 /// Whether the `Pad` group is heard on the TV too while a Steam Controller
 /// (2026) plays it, the main mix (group 0 of its manager; 0: none yet),
 /// the group's frames not yet added there, and whether the main mix's
@@ -317,6 +397,7 @@ pub(super) fn steam_phone(on: bool, speakers: bool) -> bool {
     STEAM_PHONE.store(on, Ordering::Release);
     if !on {
         PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        RADIO.store(false, Ordering::Release);
     }
     if !(on && speakers) {
         ECHO.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -325,10 +406,35 @@ pub(super) fn steam_phone(on: bool, speakers: bool) -> bool {
     HOOKED.load(Ordering::Acquire) && ROUTE_SLOT.load(Ordering::Acquire) != 0
 }
 
-/// The `Pad` group's samples (one channel, [`RATE`] a second) since the last
-/// call, appended to `out`.
+/// The sounds for the controller (one channel, [`RATE`] a second) since the
+/// last call, appended to `out`.
 pub(super) fn take_phone_audio(out: &mut Vec<f32>) {
-    out.append(&mut PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner()));
+    PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner()).take(out);
+}
+
+/// Whether the police scanner's groups play on the controller too (only
+/// while it plays the `Pad` group, [`steam_phone`]), at `volume` times their
+/// own level; false when their indices' stores were not the expected code.
+pub(super) fn police_radio(on: bool, volume: f32) -> bool {
+    RADIO_GAIN.store(volume.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+    let known = SCANNERS_KNOWN.load(Ordering::Acquire);
+    RADIO.store(on && known && STEAM_PHONE.load(Ordering::Acquire), Ordering::Release);
+    known
+}
+
+/// The police radio's frames taken for the controller and its loudest
+/// sample since the last call.
+pub(super) fn take_radio_stats() -> (u32, f32) {
+    let frames = RADIO_FRAMES.swap(0, Ordering::Relaxed);
+    (frames, f32::from_bits(RADIO_PEAK.swap(0, Ordering::Relaxed)))
+}
+
+/// Adds larp's own sound (one channel, [`RATE`] a second, made as time
+/// goes) to what the controller plays, while it plays the `Pad` group.
+pub(super) fn add_police_audio(samples: &[f32]) {
+    if STEAM_PHONE.load(Ordering::Acquire) {
+        PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner()).add(FROM_LARP, samples);
+    }
 }
 
 /// The `Pad` group's sample rate.
@@ -337,12 +443,18 @@ pub(super) const PHONE_RATE: u32 = RATE;
 /// Notes a frame of the `Pad` group for a Steam Controller (2026), mixed to
 /// one channel.
 fn note_phone_audio(left: &[f32], right: &[f32]) {
-    let mut audio = PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner());
-    audio.extend(left.iter().zip(right).map(|(l, r)| 0.5 * (l + r)));
-    if audio.len() > PHONE_AUDIO_MAX {
-        let extra = audio.len() - PHONE_AUDIO_MAX;
-        audio.drain(..extra);
+    note_mono(FROM_PAD, left, right, 1.0);
+}
+
+/// Adds a frame to [`PHONE_AUDIO`] from `source`, mixed to one channel, at
+/// `gain`.
+fn note_mono(source: usize, left: &[f32], right: &[f32], gain: f32) {
+    let mut mono = [0.0f32; FRAME];
+    for ((mono, l), r) in mono.iter_mut().zip(left).zip(right) {
+        *mono = 0.5 * (l + r) * gain;
     }
+    let count = left.len().min(right.len()).min(FRAME);
+    PHONE_AUDIO.lock().unwrap_or_else(|e| e.into_inner()).add(source, &mono[..count]);
 }
 
 /// Whether a sound for the pad speaker (route 6: the phone's ring and the
@@ -548,6 +660,16 @@ fn speaker_gain_from_env() -> f32 {
 /// # Safety
 /// The title's image is mapped at `base`.
 unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
+    // SAFETY: as the caller's.
+    unsafe { group_at(base, PAD_HAPTICS_ID) }
+}
+
+/// The group whose index the title keeps at `index` (a u16 of the image),
+/// once it has made it.
+///
+/// # Safety
+/// The title's image is mapped at `base`.
+unsafe fn group_at(base: usize, index: usize) -> Option<usize> {
     // SAFETY: globals of the mapped image; the manager and its groups are the
     // title's, alive while its mixer runs.
     unsafe {
@@ -555,7 +677,7 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
         if manager == 0 {
             return None;
         }
-        let id = std::ptr::read_volatile((base + PAD_HAPTICS_ID) as *const u16);
+        let id = std::ptr::read_volatile((base + index) as *const u16);
         let count = std::ptr::read_volatile((manager + GROUP_COUNT) as *const u32);
         let groups = std::ptr::read_volatile((manager + GROUPS) as *const usize);
         (id != 0xffff && u32::from(id) < count && groups != 0)
@@ -590,6 +712,8 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
                     &PAD_DESCRIBED,
                     "haptics: first Pad (speaker) frame",
                 );
+            } else if let Some(which) = scanner(base, group) {
+                take_radio(group, which);
             } else if group != 0
                 && PHONE_SPEAKERS.load(Ordering::Relaxed)
                 && MAIN_GROUP.load(Ordering::Relaxed) == group
@@ -664,6 +788,71 @@ unsafe fn take(
             ring.push(left, right);
         }
     }
+}
+
+/// Which of the police scanner's groups `group` is (0 `ScannerFE`, 1
+/// `ScannerPos`), while the controller wants them ([`police_radio`]).
+///
+/// # Safety
+/// The title's image is mapped at `base`.
+unsafe fn scanner(base: usize, group: usize) -> Option<usize> {
+    if group == 0 || !RADIO.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: as the caller's; the indices' stores were checked.
+    SCANNERS.iter().position(|&(index, ..)| unsafe { group_at(base, index) } == Some(group))
+}
+
+/// Keeps a frame of the police scanner's group `which` for the controller,
+/// mixed with the `Pad` group's ([`PhoneMix`]); the group goes on to the
+/// speakers as before.
+///
+/// # Safety
+/// `group` is one of the title's groups, during its output step.
+unsafe fn take_radio(group: usize, which: usize) {
+    // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
+    unsafe {
+        let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
+        if !RADIO_DESCRIBED[which].swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                group = format_args!("{group:#x}"),
+                channels,
+                sends = std::ptr::read_volatile((group + GROUP_SENDS) as *const u32),
+                "haptics: first police radio frame (scanner group {}) for the Steam Controller \
+                 (2026)",
+                ["ScannerFE", "ScannerPos"][which]
+            );
+        }
+        if channels == 0 {
+            return;
+        }
+        let buffers = (group + GROUP_BUFFERS) as *const *const f32;
+        let left = *buffers;
+        let right = if channels >= 2 { *buffers.add(1) } else { left };
+        if left.is_null() || right.is_null() {
+            return;
+        }
+        let left = std::slice::from_raw_parts(left, FRAME);
+        let right = std::slice::from_raw_parts(right, FRAME);
+        let gain = f32::from_bits(RADIO_GAIN.load(Ordering::Relaxed));
+        let peak = left.iter().chain(right).fold(0.0f32, |peak, s| peak.max(s.abs()));
+        RADIO_PEAK.fetch_max((peak * gain).to_bits(), Ordering::Relaxed);
+        RADIO_FRAMES.fetch_add(1, Ordering::Relaxed);
+        note_mono(FROM_SCANNER[which], left, right, gain);
+    }
+}
+
+/// Whether the title's stores of the police scanner's group indices are
+/// the expected code: then its indices are where [`SCANNERS`] says.
+///
+/// # Safety
+/// The image of `size` bytes at `base` is mapped.
+unsafe fn scanners_known(base: usize, size: usize) -> bool {
+    SCANNERS.iter().all(|&(_, store, bytes)| {
+        // SAFETY: inside the mapped image (checked first).
+        let at = (base + store) as *const u8;
+        store + bytes.len() <= size && unsafe { std::slice::from_raw_parts(at, bytes.len()) } == bytes
+    })
 }
 
 /// Adds the oldest `Pad` frame kept ([`Echo`]) to the main mix `group`'s
@@ -1085,6 +1274,15 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     if !unsafe { hook_pad_speaker(base, size) } {
         tracing::warn!(
             "haptics: the pad speaker is not hooked (another build?); its sounds stay on the TV"
+        );
+    }
+    // SAFETY: as above.
+    let scanners = unsafe { scanners_known(base, size) };
+    SCANNERS_KNOWN.store(scanners, Ordering::Release);
+    if !scanners {
+        tracing::warn!(
+            "haptics: the police scanner's groups are not where this build keeps them (another build?); \
+             the police radio stays on the speakers alone"
         );
     }
     HOOKED.store(true, Ordering::Release);
@@ -1746,6 +1944,63 @@ mod tests {
         echo.push(&left, &right);
         echo.clear();
         assert_eq!(echo.pop(), None, "cleared");
+    }
+
+    #[test]
+    fn the_controllers_sounds_heard_at_once_are_mixed_not_queued() {
+        let mut mix = PhoneMix::new();
+        mix.add(FROM_PAD, &[1.0; 4]);
+        mix.add(FROM_SCANNER[0], &[0.5; 6]);
+        mix.add(FROM_PAD, &[1.0; 4]);
+        let mut out = Vec::new();
+        mix.take(&mut out);
+        assert_eq!(out, [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.0, 1.0], "side by side, not queued");
+        // After a take every source starts at the front again.
+        mix.add(FROM_LARP, &[0.25; 2]);
+        mix.add(FROM_SCANNER[1], &[0.25; 3]);
+        out.clear();
+        mix.take(&mut out);
+        assert_eq!(out, [0.5, 0.5, 0.25]);
+        // At most half a second: the oldest goes, and each source's place with it.
+        mix.add(FROM_PAD, &vec![0.1; PHONE_AUDIO_MAX + 10]);
+        mix.add(FROM_SCANNER[0], &[1.0; 4]);
+        out.clear();
+        mix.take(&mut out);
+        assert_eq!(out.len(), PHONE_AUDIO_MAX);
+        assert_eq!(out[..4], [1.1; 4], "the scanner's place moved back with the cut");
+        mix.add(FROM_PAD, &[1.0; 4]);
+        mix.clear();
+        out.clear();
+        mix.take(&mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn the_scanner_indices_are_where_the_titles_stores_put_them() {
+        for (index, store, bytes) in SCANNERS {
+            assert_eq!(bytes[..3], [0x66, 0x89, 0x05], "mov [rip+disp32], ax");
+            let disp = i32::from_le_bytes(bytes[3..].try_into().unwrap());
+            assert_eq!((store as i64 + 7 + i64::from(disp)) as usize, index);
+        }
+        // Beside PadHaptics's, as the audio engine object keeps them.
+        assert!(SCANNERS.iter().all(|&(index, ..)| PAD_HAPTICS_ID - index < 0x20));
+    }
+
+    #[test]
+    fn the_police_radio_plays_only_while_the_controller_plays_and_the_stores_are_known() {
+        SCANNERS_KNOWN.store(false, Ordering::Release);
+        STEAM_PHONE.store(true, Ordering::Release);
+        assert!(!police_radio(true, 1.0));
+        assert!(!RADIO.load(Ordering::Acquire), "unknown stores");
+        SCANNERS_KNOWN.store(true, Ordering::Release);
+        assert!(police_radio(true, 3.0));
+        assert!(RADIO.load(Ordering::Acquire));
+        assert_eq!(f32::from_bits(RADIO_GAIN.load(Ordering::Relaxed)), 2.0, "at most twice");
+        assert!(police_radio(false, 1.0) && !RADIO.load(Ordering::Acquire));
+        STEAM_PHONE.store(false, Ordering::Release);
+        police_radio(true, 1.0);
+        assert!(!RADIO.load(Ordering::Acquire), "the controller plays nothing");
+        SCANNERS_KNOWN.store(false, Ordering::Release);
     }
 
     #[test]

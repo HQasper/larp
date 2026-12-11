@@ -46,8 +46,8 @@ use larp_core::steampad::{self, Family};
 use super::ps5_trigger::Trigger;
 use super::pcm::{self, PhoneStream};
 use super::steamcontroller::{
-    self, Extras, HapticRumble, HapticStats, Mapper, PhoneBuzz, PhoneMode, PhoneSound, Reader,
-    SteadyEase, TriggerFeel,
+    self, Extras, HapticRumble, HapticStats, LightLog, Lights, Mapper, PhoneBuzz, PhoneMode,
+    PhoneSound, PoliceLights, Reader, Shade, SteadyEase, TriggerFeel, Whoop,
 };
 use super::tones::{self, PhoneVoice, Recorder, TonePort};
 use super::{
@@ -241,6 +241,10 @@ struct Newer {
     /// Controller (2026)'s phone tones are written ([`TonePort`]); without
     /// it, the grips buzz instead.
     gamepad_path: Option<unsafe extern "C" fn(Gamepad) -> *const c_char>,
+    /// `SDL_SendGamepadEffect` (SDL 3.2): a Steam Controller (2026) takes a
+    /// 64-byte feature report through it, which sets its light's brightness
+    /// ([`steamcontroller::led_report`]).
+    send_effect: Option<unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool>,
 }
 
 impl Api {
@@ -282,6 +286,15 @@ impl Api {
             gamepad_path: find(c"SDL_GetGamepadPath").map(|f| {
                 // SAFETY: SDL's export of this name, of this signature.
                 unsafe { std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad) -> *const c_char>(f) }
+            }),
+            send_effect: find(c"SDL_SendGamepadEffect").map(|f| {
+                // SAFETY: SDL's export of this name, of this signature.
+                unsafe {
+                    std::mem::transmute::<
+                        Export,
+                        unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
+                    >(f)
+                }
             }),
         };
         Ok((api, newer, path))
@@ -821,6 +834,16 @@ struct Thread<'a> {
     /// (`steam_phone_sound = tones`), or as sound (`audio`), when one does.
     phone_tones: Option<PhoneTones>,
     phone_audio: Option<PhoneAudio>,
+    /// The title's police lights ([`PoliceLights`]) since `started`, its
+    /// light bar's colours for `play.log`, the siren whoop playing and when
+    /// it started, the controller's light's brightness as larp last set it,
+    /// and whether that failed (said once).
+    police: PoliceLights,
+    started: Instant,
+    light_log: LightLog,
+    whoop: Option<(Whoop, Instant)>,
+    led: Option<u8>,
+    led_refused: bool,
 }
 
 /// A Steam Controller (2026) playing the phone's sounds as sound: the
@@ -912,6 +935,12 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         phone_logged: 0,
         phone_tones: None,
         phone_audio: None,
+        police: PoliceLights::default(),
+        started: Instant::now(),
+        light_log: LightLog::default(),
+        whoop: None,
+        led: None,
+        led_refused: false,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -1471,6 +1500,7 @@ impl Thread<'_> {
         let feel_on = self.steam_config.trigger_feel > 0.0;
         let driving = crate::vehicle::seat() != crate::vehicle::Seat::None;
         self.play_tones(now);
+        self.police(now, driving);
         let buzz = self.phone_buzz(now);
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
@@ -1501,7 +1531,9 @@ impl Thread<'_> {
                         );
                     }
                     let game = self.steam_config.vehicle(pad.asked, driving);
-                    let mixed = self.steam_config.grips(game, haptic, triggers, buzz, self.haptics_on);
+                    // In a vehicle, balanced by `steam_vehicle_balance`.
+                    let config = self.steam_config.balanced_for(driving);
+                    let mixed = config.grips(game, haptic, triggers, buzz, self.haptics_on);
                     let grips = steam.steady.update(mixed, self.steam_config.rumble_steady, felt);
                     if self.haptics_on {
                         self.haptic_stats.note_grips(grips);
@@ -1542,13 +1574,125 @@ impl Thread<'_> {
             if let Some(seen) = self.haptic_stats.take() {
                 tracing::info!("host pads: haptic sounds, last 30 s: {seen}");
             }
+            if let Some(seen) = self.light_log.take() {
+                tracing::info!("host pads: the game's light bar, last 30 s: {seen}");
+            }
+            let (frames, peak) = haptics::take_radio_stats();
+            if frames > 0 {
+                tracing::info!(
+                    frames,
+                    loudest_dbfs = format_args!("{:.1}", 20.0 * peak.max(1e-6).log10()),
+                    "host pads: police radio to the Steam Controller (2026), last 30 s"
+                );
+            }
         }
+    }
+
+    /// The police, for a Steam Controller (2026): the scanner's radio on it
+    /// as `steam_police_radio` says, its light blinking with the title's
+    /// police lights (`steam_police_light`: lit on red, dark on blue, as its
+    /// light takes no colour), and a siren whoop on it as they start
+    /// (`steam_police_siren`).
+    fn police(&mut self, now: Instant, driving: bool) {
+        if !self.pads.iter().flatten().any(|pad| pad.steam.is_some()) {
+            return;
+        }
+        let config = self.steam_config;
+        let radio = self.phone_audio.is_some() && config.police_radio.wants(driving);
+        haptics::police_radio(radio, config.police_volume);
+        let colour = playstation::title_lightbar();
+        self.light_log.note(colour);
+        let since = now.saturating_duration_since(self.started).as_secs_f64();
+        let lights = self.police.update(since, colour);
+        let siren = config.police_siren && config.police_volume > 0.0 && self.phone_audio.is_some();
+        match lights {
+            Lights::Start(_) => {
+                tracing::info!(
+                    switch_every_s = format_args!("{:.2}", self.police.period().unwrap_or(0.0)),
+                    siren,
+                    light = config.police_light,
+                    "host pads: police lights: a chase started (the game's light bar switches between red and \
+                     blue)"
+                );
+                if siren {
+                    self.whoop = Some((Whoop::new(haptics::PHONE_RATE), now));
+                }
+            }
+            Lights::End => tracing::info!("host pads: police lights: they stopped"),
+            Lights::Same | Lights::Switch(_) => {}
+        }
+        if config.police_light {
+            match lights {
+                Lights::Start(shade) | Lights::Switch(shade) => {
+                    self.set_led(if shade == Shade::Red { config.led_brightness } else { 0 });
+                }
+                Lights::End => self.set_led(config.led_brightness),
+                Lights::Same => {}
+            }
+        }
+        let mut ended = false;
+        if let Some((whoop, since)) = &mut self.whoop {
+            let rate = f64::from(haptics::PHONE_RATE);
+            let due = (now.saturating_duration_since(*since).as_secs_f64() * rate) as usize;
+            let mut samples = Vec::new();
+            let count = due.saturating_sub(whoop.made());
+            ended = !whoop.fill(count, config.police_volume, &mut samples);
+            haptics::add_police_audio(&samples);
+        }
+        if ended {
+            self.whoop = None;
+        }
+    }
+
+    /// Sets the light of each Steam Controller (2026) larp reads to
+    /// `brightness` (0 to 100).
+    fn set_led(&mut self, brightness: u8) {
+        if self.led == Some(brightness) || self.led_refused {
+            return;
+        }
+        let Some(send) = self.newer.send_effect else {
+            self.led_refused = true;
+            tracing::warn!(
+                "host pads: Steam Controller (2026): SDL has no SDL_SendGamepadEffect; its light stays \
+                 as it is"
+            );
+            return;
+        };
+        let report = steamcontroller::led_report(brightness);
+        for (slot, pad) in self.pads.iter().enumerate() {
+            let Some(pad) = pad.as_ref().filter(|pad| pad.steam.is_some() && !pad.emulated) else {
+                continue;
+            };
+            // SAFETY: an open gamepad and the report's 64 bytes.
+            let sent = unsafe { send(pad.gamepad, report.as_ptr().cast(), report.len() as c_int) };
+            if !sent {
+                self.led_refused = true;
+                tracing::warn!(
+                    slot,
+                    "host pads: Steam Controller (2026): SDL did not set its light ({}); it stays as it is",
+                    self.api.error()
+                );
+                return;
+            }
+            if self.led.is_none() {
+                tracing::info!(
+                    slot,
+                    brightness,
+                    "host pads: Steam Controller (2026): its light blinks with the police lights"
+                );
+            }
+        }
+        self.led = Some(brightness);
     }
 
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         if let Some(audio) = self.phone_audio.take() {
             audio.stream.stop();
+        }
+        if self.led.is_some() {
+            // The light as it is between the police lights' blinks.
+            self.set_led(self.steam_config.led_brightness);
         }
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             // SAFETY: an open gamepad, closed once.
