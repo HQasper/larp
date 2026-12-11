@@ -33,6 +33,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,68 @@ const RUMBLE_STEP: u16 = 1024;
 /// How often `play.log` says how far apart the haptic sounds and the grips
 /// were (when anything sounded or rumbled).
 const HAPTIC_REPORT: Duration = Duration::from_secs(30);
+/// A chase starting again this soon after one ended gets no second whoop.
+const WHOOP_AGAIN: Duration = Duration::from_secs(4);
+/// The controller's light keeps the chase's last colour this long after
+/// the chase's pace stops, in case it goes on (a hitch of the game).
+const LIGHT_GRACE: Duration = Duration::from_secs(1);
+/// After a report the controller's light did not take, the next try.
+const LIGHT_RETRY: Duration = Duration::from_millis(30);
+/// Tries of a light report at once, 2 ms apart.
+const LIGHT_TRIES: u32 = 3;
+
+/// The device paths of the Steam Controllers (2026) whose light larp may
+/// set, whether larp's colour is on now, and whether the light was given
+/// back for good ([`lights_back`]).
+static LIGHT_PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LIGHT_ON: AtomicBool = AtomicBool::new(false);
+static LIGHTS_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// Sends a light report to `gamepad` through SDL, trying [`LIGHT_TRIES`]
+/// times: over the Puck, with the phone's stream going, a feature report
+/// is now and then not taken at once (SDL's driver for the 2015
+/// controller tries its reports again too).
+fn send_light(
+    send: unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
+    gamepad: Gamepad,
+    report: &[u8; 64],
+) -> bool {
+    for attempt in 0..LIGHT_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // SAFETY: an open gamepad and the report's 64 bytes.
+        if unsafe { send(gamepad, report.as_ptr().cast(), report.len() as c_int) } {
+            return true;
+        }
+    }
+    false
+}
+
+/// When larp closes: gives each Steam Controller (2026)'s light back to it
+/// (setting 37 off) if larp's colour is on, through a handle of larp's own
+/// (SDL's thread is not asked: it may be gone), and keeps SDL's thread
+/// from setting it again. Test D16 left the light blue after the game.
+pub(super) fn lights_back() {
+    LIGHTS_CLOSED.store(true, Ordering::Release);
+    if !LIGHT_ON.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let paths = LIGHT_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let report = steamcontroller::light_override_report(false);
+    for path in paths {
+        let sent = (0..5).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tones::send_feature(&path, &report).is_ok()
+        });
+        tracing::info!(
+            sent,
+            "host pads: Steam Controller (2026): its own light again, as larp closes"
+        );
+    }
+}
 /// How many phone sounds `play.log` names one by one; later ones are only
 /// counted in the 30-s line.
 const PHONE_LOGS: u32 = 40;
@@ -848,14 +911,24 @@ struct Thread<'a> {
     phone_audio: Option<PhoneAudio>,
     /// The title's police lights ([`PoliceLights`]) since `started`, its
     /// light bar's colours for `play.log`, the siren whoop playing and when
-    /// it started, the colour larp shows on the controller's light (none:
-    /// its own), whether larp has set the light at all, and whether that
-    /// failed (said once).
+    /// it started, and when the last chase ended.
     police: PoliceLights,
     started: Instant,
     light_log: LightLog,
     whoop: Option<(Whoop, Instant)>,
+    chase_ended: Option<Instant>,
+    /// The controller's light ([`Thread::flush_light`]): the colour the
+    /// police lights want on it (none: its own), when a chase's end gives it
+    /// back, the colour it shows and whether larp's colour is on (as the
+    /// controller last took them), when to try again after a failed report
+    /// and how many failed in a row, whether larp has set it at all, and
+    /// whether SDL cannot (said once).
+    led_want: Option<Shade>,
+    led_off_at: Option<Instant>,
     led: Option<Shade>,
+    led_override: bool,
+    led_retry: Instant,
+    led_fails: u32,
     led_used: bool,
     led_refused: bool,
 }
@@ -953,7 +1026,13 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         started: Instant::now(),
         light_log: LightLog::default(),
         whoop: None,
+        chase_ended: None,
+        led_want: None,
+        led_off_at: None,
         led: None,
+        led_override: false,
+        led_retry: Instant::now(),
+        led_fails: 0,
         led_used: false,
         led_refused: false,
     };
@@ -1606,6 +1685,18 @@ impl Thread<'_> {
                     "host pads: police radio to the Steam Controller (2026), last 30 s"
                 );
             }
+            let heard = haptics::take_radio_heard();
+            if !heard.is_empty() {
+                let seconds: Vec<String> = heard
+                    .iter()
+                    .map(|(db, lag, chance)| format!("{db:.0}/{chance:.0}@{lag}"))
+                    .collect();
+                tracing::info!(
+                    "host pads: police radio in the game's own mix, each second with radio (gain \
+                     dB less chance / chance dB @ frame lag): {}",
+                    seconds.join(" ")
+                );
+            }
         }
     }
 
@@ -1621,33 +1712,54 @@ impl Thread<'_> {
         let radio = self.phone_audio.is_some() && config.police_radio.wants(driving);
         haptics::police_radio(radio, config.police_volume);
         let colour = playstation::title_lightbar();
-        self.light_log.note(colour);
         let since = now.saturating_duration_since(self.started).as_secs_f64();
+        self.light_log.note(since, colour);
         let lights = self.police.update(since, colour);
-        let siren = config.police_siren && config.police_volume > 0.0 && self.phone_audio.is_some();
+        // A chase that starts again within WHOOP_AGAIN of the last one's end
+        // (a hitch of the game, most likely) gets no second whoop.
+        let again =
+            self.chase_ended.is_some_and(|at| now.saturating_duration_since(at) < WHOOP_AGAIN);
+        let siren = config.police_siren
+            && config.police_volume > 0.0
+            && self.phone_audio.is_some()
+            && !again;
         match lights {
             Lights::Start(_) => {
                 tracing::info!(
-                    switch_every_s = format_args!("{:.2}", self.police.period().unwrap_or(0.0)),
+                    switch_s = format_args!("{:.2}", self.police.period().unwrap_or(0.0)),
                     siren,
                     light = config.police_light,
                     "host pads: police lights: a chase started (the game's light bar switches between red and \
-                     blue)"
+                     blue at the chase's pace)"
                 );
                 if siren {
                     self.whoop = Some((Whoop::new(haptics::PHONE_RATE), now));
                 }
             }
-            Lights::End => tracing::info!("host pads: police lights: they stopped"),
+            Lights::End => {
+                self.chase_ended = Some(now);
+                tracing::info!(
+                    switch_s = format_args!("{:.2}", self.police.period().unwrap_or(0.0)),
+                    "host pads: police lights: the chase's pace stopped"
+                );
+            }
             Lights::Same | Lights::Switch(_) => {}
         }
         if config.police_light {
             match lights {
-                Lights::Start(shade) | Lights::Switch(shade) => self.set_light(Some(shade)),
-                Lights::End => self.set_light(None),
+                Lights::Start(shade) | Lights::Switch(shade) => {
+                    self.led_want = Some(shade);
+                    self.led_off_at = None;
+                }
+                Lights::End => self.led_off_at = Some(now + LIGHT_GRACE),
                 Lights::Same => {}
             }
+            if self.led_off_at.is_some_and(|at| now >= at) {
+                self.led_off_at = None;
+                self.led_want = None;
+            }
         }
+        self.flush_light(now);
         let mut ended = false;
         if let Some((whoop, since)) = &mut self.whoop {
             let rate = f64::from(haptics::PHONE_RATE);
@@ -1686,6 +1798,11 @@ impl Thread<'_> {
         });
         match build {
             Ok(Some(build)) if steamcontroller::LIGHT_FIRMWARE.contains(&build) => {
+                let mut paths =
+                    LIGHT_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !paths.contains(&path) {
+                    paths.push(path.clone());
+                }
                 tracing::info!(
                     slot,
                     build = format_args!("{build:08X}"),
@@ -1733,18 +1850,28 @@ impl Thread<'_> {
         let Some(pad) = self.pads[slot].as_ref().filter(|pad| pad.light()) else {
             return;
         };
-        let report = steamcontroller::light_override_report(false);
-        // SAFETY: an open gamepad and the report's 64 bytes.
-        let sent = unsafe { send(pad.gamepad, report.as_ptr().cast(), report.len() as c_int) };
+        let sent = send_light(send, pad.gamepad, &steamcontroller::light_override_report(false));
         tracing::info!(slot, sent, "host pads: Steam Controller (2026): its own light again");
         self.led = None;
+        self.led_override = false;
     }
 
-    /// Shows `shade` (red or blue) on the light of each Steam Controller
-    /// (2026) larp reads, or (`None`) gives the light back to the
-    /// controller.
-    fn set_light(&mut self, shade: Option<Shade>) {
-        if self.led == shade || self.led_refused {
+    /// Brings the light of each Steam Controller (2026) larp reads and may
+    /// light ([`Pad::light`]) to what the police lights want
+    /// (`led_want`): larp's colour on (setting 37) and red or blue, or its
+    /// own light again. A report the controller does not take (in test D16
+    /// one failed 40 s into a chase with the phone's stream going, "a
+    /// device attached to the system is not functioning", and larp gave up
+    /// on the light, leaving it blue after the game) is tried again a few
+    /// times at once and then every [`LIGHT_RETRY`], for as long as it
+    /// takes.
+    fn flush_light(&mut self, now: Instant) {
+        let want = self.led_want;
+        if self.led_refused
+            || now < self.led_retry
+            || (self.led == want && self.led_override == want.is_some())
+            || LIGHTS_CLOSED.load(Ordering::Acquire)
+        {
             return;
         }
         let Some(send) = self.newer.send_effect else {
@@ -1756,14 +1883,14 @@ impl Thread<'_> {
             return;
         };
         let mut reports = Vec::with_capacity(2);
-        if self.led.is_none() {
-            reports.push(steamcontroller::light_override_report(true));
-        }
-        match shade {
-            Some(shade) => reports.extend(steamcontroller::light_colour_report(
-                shade,
-                self.steam_config.led_brightness,
-            )),
+        match want {
+            Some(shade) => {
+                if !self.led_override {
+                    reports.push(steamcontroller::light_override_report(true));
+                }
+                let brightness = self.steam_config.led_brightness;
+                reports.extend(steamcontroller::light_colour_report(shade, brightness));
+            }
             None => reports.push(steamcontroller::light_override_report(false)),
         }
         for (slot, pad) in self.pads.iter().enumerate() {
@@ -1771,19 +1898,21 @@ impl Thread<'_> {
                 continue;
             };
             for report in &reports {
-                // SAFETY: an open gamepad and the report's 64 bytes.
-                let sent =
-                    unsafe { send(pad.gamepad, report.as_ptr().cast(), report.len() as c_int) };
-                if !sent {
-                    self.led_refused = true;
+                if send_light(send, pad.gamepad, report) {
+                    continue;
+                }
+                self.led_fails += 1;
+                self.led_retry = now + LIGHT_RETRY;
+                if self.led_fails == 1 || self.led_fails.is_multiple_of(100) {
                     tracing::warn!(
                         slot,
-                        "host pads: Steam Controller (2026): SDL did not set its light ({}); it \
-                         stays as it is",
+                        fails = self.led_fails,
+                        "host pads: Steam Controller (2026): its light did not take a report ({}); \
+                         trying again every 30 ms",
                         self.api.error()
                     );
-                    return;
                 }
+                return;
             }
             if !self.led_used {
                 tracing::info!(
@@ -1792,8 +1921,17 @@ impl Thread<'_> {
                 );
             }
         }
+        if self.led_fails > 0 {
+            tracing::info!(
+                fails = self.led_fails,
+                "host pads: Steam Controller (2026): its light took the report again"
+            );
+            self.led_fails = 0;
+        }
         self.led_used = true;
-        self.led = shade;
+        self.led = want;
+        self.led_override = want.is_some();
+        LIGHT_ON.store(self.led_override, Ordering::Release);
     }
 
     /// Closes the pads and stops SDL.
@@ -1802,7 +1940,9 @@ impl Thread<'_> {
             audio.stream.stop();
         }
         // The controller's own light again.
-        self.set_light(None);
+        self.led_want = None;
+        self.led_retry = Instant::now();
+        self.flush_light(Instant::now());
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };

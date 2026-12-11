@@ -160,7 +160,8 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
 }
 
 /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
-/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+/// connected PlayStation and XInput pads, stops USB PadHaptics streaming,
+/// and gives a Steam Controller (2026) its own light back.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
 pub fn shutdown() {
     #[cfg(windows)]
@@ -168,6 +169,7 @@ pub fn shutdown() {
         haptics::stop();
         playstation::stop_rumble();
         host::stop_xinput_rumble();
+        sdl::lights_back();
     }
 }
 

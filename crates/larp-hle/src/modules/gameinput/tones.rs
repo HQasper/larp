@@ -542,7 +542,7 @@ fn fft(re: &mut [f32], im: &mut [f32], twiddles: &[(f32, f32)]) {
 }
 
 #[cfg(windows)]
-pub(super) use port::{TonePort, ask_feature};
+pub(super) use port::{TonePort, ask_feature, send_feature};
 
 #[cfg(windows)]
 mod port {
@@ -580,6 +580,37 @@ mod port {
         if request.len() < 2 {
             return Err("no command".to_owned());
         }
+        with_feature(path, request, |handle, buffer| {
+            for _ in 0..ANSWER_READS {
+                buffer.fill(0);
+                buffer[0] = request[0];
+                let length = buffer.len() as u32;
+                // SAFETY: the buffer is the collection's feature report length.
+                let read = unsafe { HidD_GetFeature(handle, buffer.as_mut_ptr().cast(), length) };
+                if read && buffer[1] == request[1] {
+                    return Ok(buffer.clone());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(format!("no answer in {ANSWER_READS} reads"))
+        })
+    }
+
+    /// Sends `report` (its report number first) to the HID collection at
+    /// `path` as a feature report, on a handle of its own, opened for this
+    /// and closed after.
+    pub(in super::super) fn send_feature(path: &str, report: &[u8]) -> Result<(), String> {
+        with_feature(path, report, |_, _| Ok(()))
+    }
+
+    /// Opens the collection at `path`, sends `report` as a feature report
+    /// (padded to its feature report length), then hands the handle and the
+    /// buffer to `then`, and closes the handle.
+    fn with_feature<T>(
+        path: &str,
+        report: &[u8],
+        then: impl FnOnce(HANDLE, &mut Vec<u8>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut name: Vec<u16> = path.encode_utf16().collect();
         name.push(0);
         // SAFETY: a terminated path; no security attributes or template.
@@ -610,28 +641,17 @@ mod port {
             // SAFETY: as above.
             unsafe { HidD_FreePreparsedData(data) };
             let length = usize::from(caps.FeatureReportByteLength);
-            if status != HIDP_STATUS_SUCCESS || length < request.len() {
+            if status != HIDP_STATUS_SUCCESS || length < report.len() {
                 return Err(format!("its feature reports are {length} bytes"));
             }
             let mut buffer = vec![0u8; length];
-            buffer[..request.len()].copy_from_slice(request);
+            buffer[..report.len()].copy_from_slice(report);
             // SAFETY: the buffer is `length` bytes, the collection's feature report length.
             if !unsafe { HidD_SetFeature(handle, buffer.as_ptr().cast(), length as u32) } {
                 // SAFETY: plain query.
-                return Err(format!("it refused the request (error {})", unsafe { GetLastError() }));
+                return Err(format!("it refused the report (error {})", unsafe { GetLastError() }));
             }
-            for _ in 0..ANSWER_READS {
-                buffer.fill(0);
-                buffer[0] = request[0];
-                // SAFETY: as above.
-                let read =
-                    unsafe { HidD_GetFeature(handle, buffer.as_mut_ptr().cast(), length as u32) };
-                if read && buffer[1] == request[1] {
-                    return Ok(buffer);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(format!("no answer in {ANSWER_READS} reads"))
+            then(handle, &mut buffer)
         })();
         // SAFETY: opened above, closed once.
         unsafe { CloseHandle(handle) };
