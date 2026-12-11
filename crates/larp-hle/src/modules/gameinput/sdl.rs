@@ -837,12 +837,14 @@ struct Thread<'a> {
     /// The title's police lights ([`PoliceLights`]) since `started`, its
     /// light bar's colours for `play.log`, the siren whoop playing and when
     /// it started, the colour larp shows on the controller's light (none:
-    /// its own), and whether that failed (said once).
+    /// its own), whether larp has set the light at all, and whether that
+    /// failed (said once).
     police: PoliceLights,
     started: Instant,
     light_log: LightLog,
     whoop: Option<(Whoop, Instant)>,
     led: Option<Shade>,
+    led_used: bool,
     led_refused: bool,
 }
 
@@ -940,6 +942,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         light_log: LightLog::default(),
         whoop: None,
         led: None,
+        led_used: false,
         led_refused: false,
     };
     // The first poll sees the pads there are.
@@ -1127,7 +1130,11 @@ impl Thread<'_> {
             };
             let (state, _) = read_pad(&self.api, &self.newer, &self.steam_config, &mut pad);
             pad.state = state;
+            let reconnected = pad.steam.is_some() && self.led_used;
             self.pads[slot] = Some(pad);
+            if reconnected {
+                self.light_back(slot);
+            }
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state,
@@ -1641,6 +1648,23 @@ impl Thread<'_> {
         }
     }
 
+    /// A Steam Controller (2026) connected after larp set the light: it may
+    /// have gone mid-chase and kept larp's colour, so it gets its own light
+    /// back; a chase going on sets it again at its next switch.
+    fn light_back(&mut self, slot: usize) {
+        let Some(send) = self.newer.send_effect else {
+            return;
+        };
+        let Some(pad) = &self.pads[slot] else {
+            return;
+        };
+        let report = steamcontroller::light_override_report(false);
+        // SAFETY: an open gamepad and the report's 64 bytes.
+        let sent = unsafe { send(pad.gamepad, report.as_ptr().cast(), report.len() as c_int) };
+        tracing::info!(slot, sent, "host pads: Steam Controller (2026): its own light again");
+        self.led = None;
+    }
+
     /// Shows `shade` (red or blue) on the light of each Steam Controller
     /// (2026) larp reads, or (`None`) gives the light back to the
     /// controller.
@@ -1686,13 +1710,14 @@ impl Thread<'_> {
                     return;
                 }
             }
-            if self.led.is_none() {
+            if !self.led_used {
                 tracing::info!(
                     slot,
                     "host pads: Steam Controller (2026): its light shows the police lights"
                 );
             }
         }
+        self.led_used = true;
         self.led = shade;
     }
 
