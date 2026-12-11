@@ -544,18 +544,49 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
     without_record_keys(keys, taken)
 }
 
+/// The key that switches frame generation off and back on (`menu::FRAME_GENERATION`): F11. Not F6,
+/// which already switches the mouse capture (`gameinput::mouse`), so one press did both.
+const FRAME_GENERATION_KEY: u8 = 0x7A;
+
+/// The function keys larp itself already answers in play, each with what it does: a key of the
+/// menu's own must be none of them.
+#[cfg(test)]
+const HOTKEYS_IN_USE: [(u8, &str); 6] = [
+    (0x74, "F5: on-foot mode (gameinput::mouse)"),
+    (0x75, "F6: mouse capture (gameinput::mouse)"),
+    (0x76, "F7: first person (the menu), frame capture (diagnostics)"),
+    (0x77, "F8: vehicle camera auto-centre (gameinput::mouse), pass recorder (diagnostics)"),
+    (0x78, "F9: performance panel (larp_gpu::overlay::perf)"),
+    (0x79, "F10: the menu"),
+];
+
+#[cfg(test)]
+mod frame_generation_key_tests {
+    use super::{FRAME_GENERATION_KEY, HOTKEYS_IN_USE};
+
+    /// F6 switched frame generation and the mouse capture at one press: the frame-generation key is
+    /// a key nothing else of larp's answers.
+    #[test]
+    fn the_frame_generation_key_is_no_key_larp_already_answers() {
+        for (key, what) in HOTKEYS_IN_USE {
+            assert_ne!(FRAME_GENERATION_KEY, key, "the frame-generation key is already {what}");
+        }
+        assert_eq!(FRAME_GENERATION_KEY, 0x7A, "F11");
+    }
+}
+
 /// Extracts the settings-menu action bitmask, digital gamepad button bitmask
 /// (excluding analog stick/trigger axes), and raw keyboard virtual keys for
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, F6, the arrows, Enter, Escape, Tab, Page Up,
+    // Virtual keys: F10, F7, F11, the arrows, Enter, Escape, Tab, Page Up,
     // Page Down, Q and E (the tabs of the new look), Space and F (back to the
     // default: the row, the tab).
     const KEYS: [(u8, u32); 16] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
-        (0x75, menu::FRAME_GENERATION),
+        (FRAME_GENERATION_KEY, menu::FRAME_GENERATION),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),

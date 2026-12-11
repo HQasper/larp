@@ -562,7 +562,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation_cutscenes",
         page: Page::Picture,
         label: "Frame generation in cutscenes",
-        about: "Frame generation held off while the title's own camera is not its gameplay camera: in cutscenes and other scripted shots, and optionally under the cinematic camera too. It comes back on its own when play resumes; the Frame generation row keeps its value. F6 switches frame generation off and on by hand. Game build 1.0.2.1 only.",
+        about: "Frame generation held off while the title's own camera is not its gameplay camera: in cutscenes and other scripted shots, and optionally under the cinematic camera too. It comes back on its own when play resumes; the Frame generation row keeps its value. F11 switches frame generation off and on by hand. Game build 1.0.2.1 only.",
         target: Target::FrameGenerationHold,
         choices: &[c("on", 0.0), c("off in cutscenes", 1.0), c("off in cutscenes and cinematic camera", 2.0)],
         when: When::Now,

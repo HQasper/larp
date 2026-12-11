@@ -381,7 +381,7 @@ pub fn held_off() -> bool {
     HOLD_SOURCE.get().is_some_and(|held| held())
 }
 
-/// The count asked for, held off or not (the menu's F6 switch).
+/// The count asked for, held off or not (the menu's F11 switch).
 pub fn asked_by_player() -> u32 {
     ASKED.load(Relaxed)
 }

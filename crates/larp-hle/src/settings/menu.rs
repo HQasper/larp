@@ -30,7 +30,7 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
-/// Not the menu's: F6 switches frame generation off and back to the count
+/// Not the menu's: F11 switches frame generation off and back to the count
 /// it had, menu open or not.
 pub const FRAME_GENERATION: u32 = 0x1000;
 
@@ -1034,7 +1034,7 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
-/// F6 on the `frame_generation` option (its choices: off, 2x, 3x, ...):
+/// F11 on the `frame_generation` option (its choices: off, 2x, 3x, ...):
 /// from a count, off, kept as the count to go back to; from off or its
 /// default (off), the count it had last (2x at first). The pick, and the
 /// count kept.
@@ -1477,7 +1477,7 @@ mod frame_generation_key_tests {
     use super::*;
 
     #[test]
-    fn f6_switches_off_and_back_to_the_count_it_had() {
+    fn f11_switches_off_and_back_to_the_count_it_had() {
         // 4x on: off, 4x kept.
         assert_eq!(frame_generation_switch(Some(3), 1), (Some(0), 3));
         // Off: back to 4x.
