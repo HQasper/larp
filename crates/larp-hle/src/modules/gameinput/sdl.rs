@@ -30,6 +30,7 @@
 //! left trackpad click is not the View button another pad's touchpad is.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
@@ -51,6 +52,7 @@ use super::steamcontroller::{
     PhoneSound, PoliceLights, Reader, Shade, SteadyEase, TriggerFeel, Whoop,
 };
 use super::tones::{self, PhoneVoice, Recorder, TonePort};
+use crate::modules::soundtap;
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, devices, haptics, host, lock,
@@ -79,6 +81,10 @@ const RUMBLE_STEP: u16 = 1024;
 const HAPTIC_REPORT: Duration = Duration::from_secs(30);
 /// A chase starting again this soon after one ended gets no second whoop.
 const WHOOP_AGAIN: Duration = Duration::from_secs(4);
+/// The game's own sounds are kept (`soundtap`) this long after the police
+/// flasher was last on: through the red pulse between chases, so a whoop as
+/// they see the player again is kept too.
+const TAP_AFTER: Duration = Duration::from_secs(30);
 /// After a report the controller's light did not take, the next try.
 const LIGHT_RETRY: Duration = Duration::from_millis(30);
 /// Tries of a light report at once, 2 ms apart.
@@ -917,6 +923,13 @@ struct Thread<'a> {
     chase_ended: Option<Instant>,
     tape_folder: Option<PathBuf>,
     tapes: u32,
+    /// The game's own sounds (`soundtap`), kept while the player is wanted
+    /// and for [`TAP_AFTER`] after: when the player was last, the list of
+    /// them (`sounds.csv` beside the phone's recording) and how many were
+    /// written down.
+    wanted_at: Option<Instant>,
+    sounds_csv: Option<std::io::BufWriter<std::fs::File>>,
+    sounds_kept: u32,
     /// The controller's light ([`Thread::flush_light`]): the colour the
     /// police lights want on it (none: its own), the colour it shows and
     /// whether larp's colour is on (as the controller last took them), when
@@ -1029,6 +1042,9 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
             .filter(|path| !path.is_empty())
             .and_then(|path| PathBuf::from(path).parent().map(PathBuf::from)),
         tapes: 0,
+        wanted_at: None,
+        sounds_csv: None,
+        sounds_kept: 0,
         led_want: None,
         led: None,
         led_override: false,
@@ -1714,6 +1730,13 @@ impl Thread<'_> {
             && self.police.chasing();
         haptics::police_radio(radio, config.police_volume);
         haptics::chase_tape(self.tape_folder.is_some() && self.phone_audio.is_some());
+        if game.is_some_and(|chase| chase.wanted) {
+            self.wanted_at = Some(now);
+        }
+        soundtap::arm(
+            self.tape_folder.is_some()
+                && self.wanted_at.is_some_and(|at| now.saturating_duration_since(at) < TAP_AFTER),
+        );
         // A chase that starts again within WHOOP_AGAIN of the last one's end
         // (a hitch of the game, most likely) gets no second whoop.
         let again =
@@ -1760,6 +1783,7 @@ impl Thread<'_> {
         }
         self.flush_light(now);
         self.write_tapes();
+        self.write_sounds();
         let mut ended = false;
         if let Some((whoop, since)) = &mut self.whoop {
             let rate = f64::from(haptics::PHONE_RATE);
@@ -1772,6 +1796,74 @@ impl Thread<'_> {
         if ended {
             self.whoop = None;
         }
+    }
+
+    /// Writes the game's own sounds that ended down (`soundtap`): a line each
+    /// in `sounds.csv` (when it began, Unix seconds; its fingerprint;
+    /// channels; seconds; whether it played on past 5 s; its file), and the
+    /// first 2 s of each short one (under 3 s) the first time, one channel at
+    /// 24 kHz, as `sounds/<fingerprint>.wav`.
+    fn write_sounds(&mut self) {
+        let Some(folder) = &self.tape_folder else {
+            return;
+        };
+        let sounds = soundtap::take();
+        if sounds.is_empty() {
+            return;
+        }
+        if self.sounds_csv.is_none() {
+            let created = std::fs::create_dir_all(folder.join("sounds"))
+                .and_then(|()| std::fs::File::create(folder.join("sounds.csv")));
+            match created {
+                Ok(file) => {
+                    let mut csv = std::io::BufWriter::new(file);
+                    let header = b"began_unix_s,fingerprint,channels,seconds,long,file\r\n";
+                    let _ = csv.write_all(header);
+                    self.sounds_csv = Some(csv);
+                    tracing::info!(
+                        folder = %folder.display(),
+                        "host pads: police lights: the game's own sounds while the player is \
+                         wanted are written down (sounds.csv, sounds\\)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "host pads: the game's sounds cannot be written");
+                    self.tape_folder = None;
+                    return;
+                }
+            }
+        }
+        let Some(csv) = &mut self.sounds_csv else {
+            return;
+        };
+        for sound in sounds {
+            let began = sound
+                .began
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |since| since.as_secs_f64());
+            let name = format!("{:016x}", sound.fingerprint);
+            let mut file = String::new();
+            if let Some(samples) = sound.samples.filter(|_| !sound.long && sound.seconds < 3.0) {
+                let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let mut bytes = tones::wav_header(soundtap::RATE, data.len() as u32).to_vec();
+                bytes.extend_from_slice(&data);
+                file = format!("sounds\\{name}.wav");
+                let path = folder.join("sounds").join(format!("{name}.wav"));
+                if std::fs::write(path, bytes).is_ok() {
+                    self.sounds_kept += 1;
+                } else {
+                    file.clear();
+                }
+            }
+            let _ = write!(
+                csv,
+                "{began:.3},{name},{},{:.3},{},{file}\r\n",
+                sound.channels,
+                sound.seconds,
+                u8::from(sound.long)
+            );
+        }
+        let _ = csv.flush();
     }
 
     /// Writes the game's sound kept around chase starts beside the phone's

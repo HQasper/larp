@@ -298,6 +298,7 @@ pub extern "system" fn XApuEnqueueCommand(
                 match Stream::new(connection.process, channels, start_pitch) {
                     Some(s) => {
                         *slot = Some(s);
+                        super::soundtap::started(handle as usize, id.stream, channels as usize);
                         S_OK
                     }
                     None => {
@@ -309,12 +310,14 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         DEACTIVATE => {
             *slot = None;
+            super::soundtap::ended(handle as usize, id.stream);
             #[cfg(feature = "diagnostics")]
             opus_log(handle, stream, None);
         }
         RESET => {
             if let Some(s) = slot {
                 s.reset(id.options & RESET_DECODER != 0);
+                super::soundtap::started(handle as usize, id.stream, 0);
             }
         }
         NOTIFY => {}
@@ -323,9 +326,14 @@ pub extern "system" fn XApuEnqueueCommand(
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {
                 Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                    process(d, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
+                    let tap = (handle as usize, id.stream);
+                    let scratch = &mut state_ref.pcm_scratch;
+                    process(d, connection.options, &command, scratch, &mut result, tap);
                 }
-                Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
+                Some(s) => {
+                    let tap = (handle as usize, id.stream);
+                    s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result, tap);
+                }
                 None => result.error = INVALID_STREAM,
             }
             #[cfg(feature = "diagnostics")]
@@ -427,6 +435,7 @@ impl Stream {
         command: &Process,
         pcm: &mut Vec<f32>,
         result: &mut ApuResult,
+        tap: (usize, u32),
     ) {
         let Some(converter) = &mut self.converter else {
             result.error = INVALID_STREAM;
@@ -455,6 +464,7 @@ impl Stream {
                         result.error = BAD_PACKET;
                         return;
                     };
+                    super::soundtap::decoded(tap.0, tap.1, bytes, kept, channels);
                     converter.input.extend_from_slice(kept);
                 }
                 None => {
@@ -473,6 +483,8 @@ impl Stream {
                                 .map(|b| f32::from_le_bytes(*b)),
                         );
                     }
+                    let added = &converter.input[converter.input.len() - count * channels..];
+                    super::soundtap::decoded(tap.0, tap.1, bytes, added, channels);
                 }
             }
         }
@@ -684,6 +696,7 @@ fn process(
     command: &Process,
     pcm: &mut Vec<f32>,
     result: &mut ApuResult,
+    tap: (usize, u32),
 ) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
@@ -702,6 +715,7 @@ fn process(
         result.error = BAD_PACKET;
         return;
     };
+    super::soundtap::decoded(tap.0, tap.1, packet, kept, channels);
     let frames = kept.len() / channels;
     let bytes = kept.len() * 4;
     if bytes > 0 {

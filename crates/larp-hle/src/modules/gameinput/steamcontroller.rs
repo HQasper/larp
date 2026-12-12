@@ -826,7 +826,9 @@ pub(super) struct Config {
     /// left 1.6 times, the right 0.4 times; test D17) the right felt the
     /// stronger again, though the log had the left grip at about four times
     /// the right's speed: the controller's right grip is felt far more for its
-    /// speed. So the default is -0.85 (the left 1.85 times, the right 0.15).
+    /// speed. At -0.85 (the left 1.85 times, the right 0.15; test D18) still
+    /// a little stronger on the right, so the default is -0.93 (the left 1.93
+    /// times, the right 0.07).
     pub vehicle_balance: f32,
     /// The title's trigger effects (the PS5 build's adaptive triggers) and
     /// its trigger motor levels in the grips, times their usual (0 to 2; 0
@@ -1011,7 +1013,7 @@ impl Default for Config {
             haptics_width: 2.0,
             rumble_steady: 0.7,
             vehicle_rumble: 0.9,
-            vehicle_balance: -0.85,
+            vehicle_balance: -0.93,
             trigger_feel: 1.0,
             trigger_hold: 0.05,
             phone: PhoneMode::Both,
@@ -1784,7 +1786,7 @@ mod tests {
         assert_eq!(config.reader, Reader::Larp, "larp reads the controller, Steam started or not");
         assert_eq!(config.rumble_source, RumbleSource::Both);
         assert_eq!(config.rumble_balance, -0.3, "the left grip stronger (tests D13, D14)");
-        assert_eq!(config.vehicle_balance, -0.85, "left strong in a vehicle (tests D15-D17)");
+        assert_eq!(config.vehicle_balance, -0.93, "left strong in a vehicle (tests D15-D18)");
         assert_eq!(config.police_radio, PoliceRadio::Driving, "the police radio while driving");
         assert_eq!((config.police_volume, config.led_brightness), (1.0, 100));
         assert!(config.police_light && config.police_siren);

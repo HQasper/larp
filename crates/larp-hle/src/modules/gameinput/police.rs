@@ -31,8 +31,9 @@ const DURATIONS: usize = 7;
 /// chase's: 714 ms is, 857 ms (the player only wanted) is not.
 pub(super) const CHASE_MS: u32 = 790;
 /// A flasher the title has not updated for this long is off (it updates its
-/// pad effects every frame while they run).
-const STALE: Duration = Duration::from_millis(300);
+/// pad effects every frame while they run; test D18 had one go 0.3 s without
+/// an update mid-chase, a hitch of the game, and the chase end then).
+const STALE: Duration = Duration::from_secs(1);
 /// Flashers kept, and lines written about them.
 const KEPT: usize = 16;
 const LOGGED: u32 = 200;
@@ -85,6 +86,11 @@ pub(super) fn duration(raw: u32) -> u32 {
 pub(super) struct Chase {
     /// A police flasher, updated just now, at a chase's pace.
     pub(super) on: bool,
+    /// A police flasher on, updated just now, at any pace: the player is
+    /// wanted (its index is the wanted level less one: test D18 had its
+    /// durations at 1000, 850, 700, 550, 400, 250 and 6 ms, and its index
+    /// rise with the stars).
+    pub(super) wanted: bool,
     /// Chases started so far: a police flasher going to a chase's pace (from
     /// off, a slower pace or its reset).
     pub(super) starts: u32,
@@ -135,10 +141,12 @@ impl Flashers {
 
     /// The chase at `now`.
     pub(super) fn chase(&self, now: Instant) -> Chase {
-        let on = self.seen.iter().any(|&(_, flasher, updated)| {
-            flasher.chase() && now.saturating_duration_since(updated) < STALE
+        let fresh = |updated: Instant| now.saturating_duration_since(updated) < STALE;
+        let on = self.seen.iter().any(|&(_, flasher, updated)| flasher.chase() && fresh(updated));
+        let wanted = self.seen.iter().any(|&(_, flasher, updated)| {
+            flasher.police() && flasher.index >= 0 && fresh(updated)
         });
-        Chase { on, starts: self.starts }
+        Chase { on, wanted, starts: self.starts }
     }
 }
 
@@ -361,29 +369,29 @@ mod tests {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         assert!(flashers.note(1, flasher(0), at(0)).is_some(), "a new flasher is logged");
-        assert_eq!(flashers.chase(at(0)), Chase { on: false, starts: 0 });
+        assert_eq!(flashers.chase(at(0)), Chase { on: false, wanted: true, starts: 0 });
         assert!(flashers.note(1, flasher(0), at(16)).is_none(), "nothing changed");
         let line = flashers.note(1, flasher(1), at(33)).expect("its index changed");
         assert!(line.contains("index 1 (714 ms a switch)") && line.ends_with(": a chase"), "{line}");
-        assert_eq!(flashers.chase(at(33)), Chase { on: true, starts: 1 });
+        assert_eq!(flashers.chase(at(33)), Chase { on: true, wanted: true, starts: 1 });
         flashers.note(1, flasher(1), at(50));
         assert_eq!(flashers.chase(at(50)).starts, 1, "the same chase");
         // Not updated for a while (a pause): off, and on again without a
         // new start.
-        assert!(!flashers.chase(at(50) + STALE).on);
+        assert_eq!(flashers.chase(at(50) + STALE), Chase { on: false, wanted: false, starts: 1 });
         flashers.note(1, flasher(1), at(2000));
-        assert_eq!(flashers.chase(at(2000)), Chase { on: true, starts: 1 });
+        assert_eq!(flashers.chase(at(2000)), Chase { on: true, wanted: true, starts: 1 });
         // Back to the slower pace: over; fast again: a second chase.
         flashers.note(1, flasher(0), at(2016));
         assert!(!flashers.chase(at(2016)).on);
         flashers.note(1, flasher(1), at(2033));
-        assert_eq!(flashers.chase(at(2033)), Chase { on: true, starts: 2 });
+        assert_eq!(flashers.chase(at(2033)).starts, 2);
         // Reset by the title: over at once, and its next fast update starts
         // a third.
         flashers.reset(1);
-        assert!(!flashers.chase(at(2034)).on);
+        assert_eq!(flashers.chase(at(2034)), Chase { on: false, wanted: false, starts: 2 });
         flashers.note(1, flasher(1), at(2050));
-        assert_eq!(flashers.chase(at(2050)), Chase { on: true, starts: 3 });
+        assert_eq!(flashers.chase(at(2050)), Chase { on: true, wanted: true, starts: 3 });
     }
 
     #[test]
